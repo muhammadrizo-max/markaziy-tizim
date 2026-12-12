@@ -5,6 +5,7 @@ import { jwtVerify, SignJWT } from 'jose';
 import crypto from 'node:crypto';
 import {
   decryptSecret,
+  getSetupTokenSecret,
   hashPassword,
   isUsingEnvMasterKey,
   sha256Hex,
@@ -62,8 +63,6 @@ import {
   setAllSimulatorsRevoked,
   syncSimulatorKey,
 } from './simulators.ts';
-
-const EPHEMERAL_SETUP_KEY = crypto.randomBytes(32);
 
 export function createApiRouter(getPort: () => number) {
   const router = express.Router();
@@ -157,7 +156,7 @@ export function createApiRouter(getPort: () => number) {
         .setProtectedHeader({ alg: 'HS256' })
         .setIssuedAt()
         .setExpirationTime('10m')
-        .sign(EPHEMERAL_SETUP_KEY);
+        .sign(getSetupTokenSecret());
 
       res.cookie('vc_setup_token', setupJwt, {
         httpOnly: true,
@@ -197,7 +196,7 @@ export function createApiRouter(getPort: () => number) {
 
       let secretFromToken = '';
       try {
-        const verified = await jwtVerify(setupToken, EPHEMERAL_SETUP_KEY);
+        const verified = await jwtVerify(setupToken, getSetupTokenSecret());
         secretFromToken = String(verified.payload.secret || '');
       } catch {
         res.status(400).json({ error: 'Sozlash sessiyasi muddati tugagan.' });

@@ -2,15 +2,41 @@ import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { SignJWT, jwtVerify, type JWTPayload } from 'jose';
 
+function getEnvKeySeed(): string | null {
+  return (
+    process.env.MASTER_ENCRYPTION_KEY?.trim() ||
+    process.env.SUPABASE_DATABASE_URL?.trim() ||
+    process.env.DATABASE_URL?.trim() ||
+    process.env.POSTGRES_URL?.trim() ||
+    process.env.VERCEL_PROJECT_ID?.trim() ||
+    process.env.APP_URL?.trim() ||
+    null
+  );
+}
+
+const ENV_SEED = getEnvKeySeed();
+
 const DEV_KEY_FALLBACK = crypto.scryptSync(
-  process.env.APP_URL || 'visioncore-preview-vault-dev',
+  ENV_SEED || 'visioncore-preview-vault-dev',
   'visioncore-master-salt-v1',
   32
 );
 
-const EPHEMERAL_ACCESS_SECRET = crypto.randomBytes(32);
-const EPHEMERAL_REFRESH_SECRET = crypto.randomBytes(32);
-const EPHEMERAL_PREAUTH_SECRET = crypto.randomBytes(32);
+const FALLBACK_ACCESS_SECRET = ENV_SEED
+  ? crypto.scryptSync(ENV_SEED, 'visioncore-jwt-access-v1', 32)
+  : crypto.randomBytes(32);
+
+const FALLBACK_REFRESH_SECRET = ENV_SEED
+  ? crypto.scryptSync(ENV_SEED, 'visioncore-jwt-refresh-v1', 32)
+  : crypto.randomBytes(32);
+
+const FALLBACK_PREAUTH_SECRET = ENV_SEED
+  ? crypto.scryptSync(ENV_SEED, 'visioncore-jwt-preauth-v1', 32)
+  : crypto.randomBytes(32);
+
+const FALLBACK_SETUP_SECRET = ENV_SEED
+  ? crypto.scryptSync(ENV_SEED, 'visioncore-jwt-setup-v1', 32)
+  : crypto.randomBytes(32);
 
 function getMasterEncryptionKey(): Buffer {
   const raw = process.env.MASTER_ENCRYPTION_KEY?.trim();
@@ -29,19 +55,26 @@ export function isUsingEnvMasterKey(): boolean {
 
 function getAccessSecret(): Uint8Array {
   const raw = process.env.JWT_ACCESS_SECRET?.trim();
-  return raw ? new TextEncoder().encode(raw) : EPHEMERAL_ACCESS_SECRET;
+  return raw ? new TextEncoder().encode(raw) : FALLBACK_ACCESS_SECRET;
 }
 
 function getRefreshSecret(): Uint8Array {
   const raw = process.env.JWT_REFRESH_SECRET?.trim();
-  return raw ? new TextEncoder().encode(raw) : EPHEMERAL_REFRESH_SECRET;
+  return raw ? new TextEncoder().encode(raw) : FALLBACK_REFRESH_SECRET;
 }
 
 function getPreAuthSecret(): Uint8Array {
   const raw = process.env.JWT_ACCESS_SECRET?.trim();
   return raw
     ? crypto.createHash('sha256').update(`${raw}:preauth`).digest()
-    : EPHEMERAL_PREAUTH_SECRET;
+    : FALLBACK_PREAUTH_SECRET;
+}
+
+export function getSetupTokenSecret(): Uint8Array {
+  const raw = process.env.JWT_ACCESS_SECRET?.trim();
+  return raw
+    ? crypto.createHash('sha256').update(`${raw}:setup`).digest()
+    : FALLBACK_SETUP_SECRET;
 }
 
 export interface EncryptedPayload {

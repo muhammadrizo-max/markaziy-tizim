@@ -164,6 +164,15 @@ export function strictCorsMiddleware(req: Request, res: Response, next: NextFunc
           // ignore malformed APP_URL
         }
       }
+      for (const vercelHost of [
+        process.env.VERCEL_URL,
+        process.env.VERCEL_BRANCH_URL,
+        process.env.VERCEL_PROJECT_PRODUCTION_URL,
+      ]) {
+        if (vercelHost?.trim()) {
+          allowedHosts.add(vercelHost.trim().replace(/^https?:\/\//, ''));
+        }
+      }
       if (allowedHosts.has(originUrl.host)) {
         allowed = true;
       }

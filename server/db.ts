@@ -88,7 +88,11 @@ export interface AuditLogRow {
   created_at: string;
 }
 
-const supabaseUrl = process.env.SUPABASE_DATABASE_URL?.trim();
+const supabaseUrl =
+  process.env.SUPABASE_DATABASE_URL?.trim() ||
+  process.env.DATABASE_URL?.trim() ||
+  process.env.POSTGRES_URL?.trim() ||
+  '';
 let pgPool: Pool | null = null;
 let sqliteDb: DatabaseSync | null = null;
 let initPromise: Promise<void> | null = null;
@@ -99,7 +103,7 @@ export function getDbEngineName(): 'postgresql' | 'sqlite' {
 
 function getSqlite(): DatabaseSync {
   if (!sqliteDb) {
-    const dataDir = path.resolve(process.cwd(), 'data');
+    const dataDir = process.env.VERCEL ? '/tmp' : path.resolve(process.cwd(), 'data');
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
     }
@@ -113,8 +117,10 @@ function getPg(): Pool {
   if (!pgPool) {
     pgPool = new Pool({
       connectionString: supabaseUrl,
-      ssl: supabaseUrl?.includes('localhost') ? false : { rejectUnauthorized: false },
-      max: 10,
+      ssl: supabaseUrl.includes('localhost') || supabaseUrl.includes('127.0.0.1')
+        ? false
+        : { rejectUnauthorized: false },
+      max: process.env.VERCEL ? 3 : 10,
       connectionTimeoutMillis: 10000,
     });
   }
@@ -281,7 +287,10 @@ export async function ensureDatabaseInitialized(): Promise<void> {
       }
 
       await seedDefaultSimulatorProjectsIfEmpty();
-    })();
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
   }
   return initPromise;
 }

@@ -338,6 +338,128 @@ export function createSimulatorRouter() {
   return router;
 }
 
+function invokeSimulatorInProcess(params: {
+  slug: string;
+  path: string;
+  method: 'GET' | 'POST' | 'PATCH';
+  apiKey: string;
+  body?: unknown;
+}): { ok: boolean; status: number; data: Record<string, unknown> } {
+  const node = simNodes.get(params.slug);
+  if (!node) {
+    return { ok: false, status: 404, data: { error: 'Simulyator tuguni topilmadi.' } };
+  }
+
+  const bodyObj = (params.body && typeof params.body === 'object' ? params.body : {}) as Record<string, unknown>;
+
+  if (params.method === 'GET' && params.path === '/status') {
+    const auth = authorizeSimRequest(node, params.apiKey, 'READ_ONLY');
+    if (!auth.ok) return { ok: false, status: auth.status, data: { error: auth.error } };
+    node.requestsToday += 1;
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        slug: node.slug,
+        displayName: node.displayName,
+        kind: node.kind,
+        running: node.running,
+        maintenanceMode: node.maintenanceMode,
+        rateLimitPerMin: node.rateLimitPerMin,
+        transportMode: node.transportMode,
+        requestsToday: node.requestsToday,
+        activeUsers: node.running ? node.activeUsers : 0,
+        errorRatePct: node.errorRatePct,
+        uptimeSeconds: Math.floor((Date.now() - node.bootTimeMs) / 1000),
+        messagesSent: node.messagesSent.slice(0, 10),
+        logs: node.logs.slice(0, 20),
+      },
+    };
+  }
+
+  if (params.method === 'POST' && params.path === '/control/toggle') {
+    const auth = authorizeSimRequest(node, params.apiKey, 'ADMIN_CONTROL');
+    if (!auth.ok) return { ok: false, status: auth.status, data: { error: auth.error } };
+    const nextRunning = typeof bodyObj.running === 'boolean' ? bodyObj.running : !node.running;
+    node.running = nextRunning;
+    node.logs.unshift({
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      level: nextRunning ? 'INFO' : 'WARN',
+      message: nextRunning ? 'Xizmat markaziy paneldan qayta ishga tushirildi.' : "Xizmat markaziy paneldan to'xtatildi.",
+    });
+    node.logs = node.logs.slice(0, 30);
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        success: true,
+        running: node.running,
+        message: node.running ? 'Xizmat faollashtirildi.' : "Xizmat to'xtatildi.",
+      },
+    };
+  }
+
+  if (params.method === 'POST' && params.path === '/control/broadcast') {
+    const auth = authorizeSimRequest(node, params.apiKey, 'ADMIN_CONTROL');
+    if (!auth.ok) return { ok: false, status: auth.status, data: { error: auth.error } };
+    const target = String(bodyObj.target || '').trim().slice(0, 120);
+    const message = String(bodyObj.message || '').trim().slice(0, 1000);
+    if (!target || !message) {
+      return { ok: false, status: 400, data: { error: 'Qabul qiluvchi va xabar matni kiritilishi shart.' } };
+    }
+    const entry: SimBroadcastEntry = {
+      id: crypto.randomUUID(),
+      target,
+      message,
+      sentAt: new Date().toISOString(),
+    };
+    node.messagesSent.unshift(entry);
+    node.messagesSent = node.messagesSent.slice(0, 20);
+    node.logs.unshift({
+      id: crypto.randomUUID(),
+      timestamp: entry.sentAt,
+      level: 'INFO',
+      message: `Xabar yuborildi -> ${target} (${message.slice(0, 48)}${message.length > 48 ? '...' : ''})`,
+    });
+    node.logs = node.logs.slice(0, 30);
+    return { ok: true, status: 200, data: { success: true, entry } };
+  }
+
+  if (params.method === 'PATCH' && params.path === '/control/settings') {
+    const auth = authorizeSimRequest(node, params.apiKey, 'ADMIN_CONTROL');
+    if (!auth.ok) return { ok: false, status: auth.status, data: { error: auth.error } };
+    if (typeof bodyObj.maintenanceMode === 'boolean') {
+      node.maintenanceMode = bodyObj.maintenanceMode;
+    }
+    if (typeof bodyObj.rateLimitPerMin === 'number' && bodyObj.rateLimitPerMin >= 10 && bodyObj.rateLimitPerMin <= 10000) {
+      node.rateLimitPerMin = Math.round(bodyObj.rateLimitPerMin);
+    }
+    if (typeof bodyObj.transportMode === 'string' && bodyObj.transportMode.trim().length > 0) {
+      node.transportMode = bodyObj.transportMode.trim().slice(0, 40);
+    }
+    node.logs.unshift({
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      level: 'INFO',
+      message: `Konfiguratsiya yangilandi (maintenance=${node.maintenanceMode}, limit=${node.rateLimitPerMin}/daq, mode=${node.transportMode})`,
+    });
+    node.logs = node.logs.slice(0, 30);
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        success: true,
+        maintenanceMode: node.maintenanceMode,
+        rateLimitPerMin: node.rateLimitPerMin,
+        transportMode: node.transportMode,
+      },
+    };
+  }
+
+  return { ok: false, status: 404, data: { error: 'Simulyator marshruti topilmadi.' } };
+}
+
 export async function dispatchToProjectNode(params: {
   baseUrl: string;
   isSimulator: boolean;
@@ -349,10 +471,20 @@ export async function dispatchToProjectNode(params: {
   localPort: number;
 }): Promise<{ ok: boolean; status: number; latencyMs: number; data: Record<string, unknown> }> {
   const started = Date.now();
-  const targetUrl = params.isSimulator
-    ? `http://127.0.0.1:${params.localPort}${params.baseUrl}${params.path}`
-    : `${params.baseUrl}${params.path}`;
 
+  if (params.isSimulator && params.baseUrl.startsWith('/sim/')) {
+    const slug = params.baseUrl.slice('/sim/'.length).replace(/\/+$/, '');
+    const res = invokeSimulatorInProcess({
+      slug,
+      path: params.path,
+      method: params.method,
+      apiKey: params.apiKey,
+      body: params.body,
+    });
+    return { ...res, latencyMs: Math.max(1, Date.now() - started) };
+  }
+
+  const targetUrl = `${params.baseUrl}${params.path}`;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 6000);
   try {
