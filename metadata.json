@@ -1,0 +1,6 @@
+{
+  "name": "VisionCore Group — Markaziy Admin Panel",
+  "description": "VisionCore Group Telegram botlari va veb-ilovalari uchun AES-256-GCM shifrlash, TOTP 2FA va Kill Switch himoyasiga ega markaziy boshqaruv paneli.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

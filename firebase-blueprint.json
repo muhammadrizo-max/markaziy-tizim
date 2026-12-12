@@ -1,0 +1,120 @@
+{
+  "entities": {
+    "SyncedProject": {
+      "title": "SyncedProject",
+      "description": "Cloud-backed project metadata synchronized by the VisionCore admin (excludes API keys).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "localProjectId": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "type": {
+          "type": "string",
+          "enum": ["telegram_bot", "web_app", "website"]
+        },
+        "apiBaseUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "status": {
+          "type": "string",
+          "enum": ["online", "offline", "locked"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "localProjectId", "name", "type", "apiBaseUrl", "status", "createdAt", "updatedAt"]
+    },
+    "SyncedAuditLog": {
+      "title": "SyncedAuditLog",
+      "description": "Immutable security audit log snapshot synced to cloud storage.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["INFO", "WARN", "CRITICAL"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["SUCCESS", "DENIED", "ERROR"]
+        },
+        "actorIp": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "action", "severity", "status", "actorIp", "createdAt"]
+    },
+    "AdminRegistry": {
+      "title": "AdminRegistry",
+      "description": "Verified VisionCore admin identity record.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 200
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRegistry" },
+      "description": "Verified administrator allowlist record."
+    },
+    "/syncedProjects/{projectId}": {
+      "schema": { "$ref": "#/entities/SyncedProject" },
+      "description": "Cloud-synced VisionCore project metadata scoped to ownerId."
+    },
+    "/syncedAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/SyncedAuditLog" },
+      "description": "Cloud-synced immutable audit events scoped to ownerId."
+    }
+  }
+}

@@ -1,0 +1,1156 @@
+import express, { type Response } from 'express';
+import { generateSecret, generateURI, verify as verifyTotp } from 'otplib';
+import QRCode from 'qrcode';
+import { jwtVerify, SignJWT } from 'jose';
+import crypto from 'node:crypto';
+import {
+  decryptSecret,
+  hashPassword,
+  isUsingEnvMasterKey,
+  sha256Hex,
+  signAccessToken,
+  signRefreshToken,
+  signPreAuthToken,
+  verifyPassword,
+  verifyPreAuthToken,
+  verifyRefreshToken,
+} from './crypto.ts';
+import {
+  addIpWhitelistEntry,
+  createAdminAccount,
+  createProjectRecord,
+  createRefreshSession,
+  deleteIpWhitelistEntry,
+  deleteProjectRecord,
+  generateSessionUuid,
+  getAdminAccount,
+  getAllProjectKeys,
+  getDbEngineName,
+  getProjectById,
+  getProjectKeys,
+  getRefreshSessionByHash,
+  getSecurityState,
+  listAuditLogs,
+  listIpWhitelist,
+  listProjects,
+  restoreKillSwitchInDb,
+  revokeRefreshFamily,
+  revokeRefreshSessionById,
+  setProjectKeyActive,
+  setWhitelistEnforced,
+  triggerKillSwitchInDb,
+  updateAdminAuthFailures,
+  updateProjectStatus,
+  upsertProjectKey,
+  writeAuditLog,
+  type ProjectType,
+} from './db.ts';
+import {
+  clearAuthCookies,
+  createRateLimiter,
+  enforceIpWhitelist,
+  isValidIpOrCidr,
+  normalizeClientIp,
+  requireAdminAuth,
+  setAuthCookies,
+  validateExternalUrl,
+  type AuthenticatedRequest,
+} from './security.ts';
+import {
+  dispatchToProjectNode,
+  registerCustomSimulatorNode,
+  setAllSimulatorsRevoked,
+  syncSimulatorKey,
+} from './simulators.ts';
+
+const EPHEMERAL_SETUP_KEY = crypto.randomBytes(32);
+
+export function createApiRouter(getPort: () => number) {
+  const router = express.Router();
+
+  const authRateLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    maxRequests: 12,
+    keyPrefix: 'auth',
+  });
+
+  const sensitiveRateLimiter = createRateLimiter({
+    windowMs: 5 * 60 * 1000,
+    maxRequests: 20,
+    keyPrefix: 'sensitive',
+  });
+
+  // 1. Auth & System Status (Read-only bootstrap check)
+  router.get('/auth/status', async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = normalizeClientIp(req);
+    try {
+      const [admin, securityState] = await Promise.all([getAdminAccount(), getSecurityState()]);
+      const setupRequired = !admin;
+
+      let authenticated = false;
+      let adminUsername: string | null = null;
+      let preAuthPending = false;
+
+      if (!setupRequired) {
+        const accessToken = req.cookies?.vc_access_token as string | undefined;
+        if (accessToken) {
+          const { verifyAccessToken } = await import('./crypto.ts');
+          const claims = await verifyAccessToken(accessToken);
+          if (claims) {
+            authenticated = true;
+            adminUsername = claims.username;
+          }
+        }
+        if (!authenticated && req.cookies?.vc_preauth_token) {
+          const pre = await verifyPreAuthToken(String(req.cookies.vc_preauth_token));
+          if (pre) {
+            preAuthPending = true;
+            adminUsername = pre.username;
+          }
+        }
+      }
+
+      res.json({
+        setupRequired,
+        authenticated,
+        preAuthPending,
+        adminUsername,
+        clientIp,
+        securityState: {
+          killSwitchActive: securityState.kill_switch_active,
+          activatedAt: securityState.activated_at,
+          reason: securityState.reason,
+          whitelistEnforced: securityState.whitelist_enforced,
+          usingEnvMasterKey: isUsingEnvMasterKey(),
+          dbEngine: getDbEngineName(),
+        },
+      });
+    } catch (error) {
+      console.error('Auth status error:', error);
+      res.status(500).json({ error: 'Tizim holatini tekshirishda xatolik yuz berdi.' });
+    }
+  });
+
+  // 2. First-Run Onboarding: Generate TOTP QR Secret
+  router.post('/auth/setup/init', authRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const existingAdmin = await getAdminAccount();
+      if (existingAdmin) {
+        res.status(403).json({ error: 'Administrator hisobi allaqachon faollashtirilgan.' });
+        return;
+      }
+
+      const usernameInput = String(req.body?.username || 'admin').trim().slice(0, 48) || 'admin';
+      const secret = generateSecret();
+      const otpauthUri = generateURI({
+        issuer: 'VisionCore Group',
+        label: usernameInput,
+        secret,
+      });
+      const qrDataUrl = await QRCode.toDataURL(otpauthUri, {
+        width: 240,
+        margin: 1,
+        color: { dark: '#F1F5F9', light: '#0B0F17' },
+      });
+
+      const setupJwt = await new SignJWT({ secret, username: usernameInput })
+        .setProtectedHeader({ alg: 'HS256' })
+        .setIssuedAt()
+        .setExpirationTime('10m')
+        .sign(EPHEMERAL_SETUP_KEY);
+
+      res.cookie('vc_setup_token', setupJwt, {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        partitioned: true,
+        path: '/',
+        maxAge: 10 * 60 * 1000,
+      });
+
+      res.json({
+        qrDataUrl,
+        manualSecret: secret,
+        otpauthUri,
+      });
+    } catch (error) {
+      console.error('Setup init error:', error);
+      res.status(500).json({ error: '2FA QR kodini yaratishda xatolik yuz berdi.' });
+    }
+  });
+
+  // 3. First-Run Onboarding: Verify Password + TOTP & Lock Setup
+  router.post('/auth/setup/complete', authRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = normalizeClientIp(req);
+    try {
+      const existingAdmin = await getAdminAccount();
+      if (existingAdmin) {
+        res.status(403).json({ error: 'Sozlash ustasi qulflangan: admin hisobi mavjud.' });
+        return;
+      }
+
+      const setupToken = req.cookies?.vc_setup_token as string | undefined;
+      if (!setupToken) {
+        res.status(400).json({ error: 'Sozlash sessiyasi topilmadi. Qaytadan QR kod yarating.' });
+        return;
+      }
+
+      let secretFromToken = '';
+      try {
+        const verified = await jwtVerify(setupToken, EPHEMERAL_SETUP_KEY);
+        secretFromToken = String(verified.payload.secret || '');
+      } catch {
+        res.status(400).json({ error: 'Sozlash sessiyasi muddati tugagan.' });
+        return;
+      }
+
+      const username = String(req.body?.username || '').trim();
+      const password = String(req.body?.password || '');
+      const totpCode = String(req.body?.totpCode || '').replace(/\s+/g, '');
+      const whitelistCurrentIp = Boolean(req.body?.whitelistCurrentIp);
+
+      if (!/^[a-zA-Z0-9_.-]{3,32}$/.test(username)) {
+        res.status(400).json({ error: 'Login 3-32 belgidan iborat (harf, raqam, _ . -) bo\'lishi kerak.' });
+        return;
+      }
+      if (password.length < 10 || password.length > 128) {
+        res.status(400).json({ error: 'Parol kamida 10 ta belgidan iborat bo\'lishi shart.' });
+        return;
+      }
+      if (!/^\d{6}$/.test(totpCode)) {
+        res.status(400).json({ error: '6 xonali Google Authenticator kodini kiriting.' });
+        return;
+      }
+
+      const totpCheck = await verifyTotp({ secret: secretFromToken, token: totpCode });
+      if (!totpCheck.valid) {
+        res.status(400).json({ error: "Tasdiqlash kodi noto'g'ri. Authenticator vaqtini tekshiring." });
+        return;
+      }
+
+      const passwordHash = await hashPassword(password);
+      const admin = await createAdminAccount({
+        username,
+        passwordHash,
+        totpSecretPlain: secretFromToken,
+      });
+
+      if (whitelistCurrentIp && isValidIpOrCidr(clientIp)) {
+        await addIpWhitelistEntry(clientIp, 'Asosiy Admin Qurilmasi');
+        await setWhitelistEnforced(true);
+      }
+
+      const sessionId = generateSessionUuid();
+      const familyId = generateSessionUuid();
+      const refreshJti = generateSessionUuid();
+      const accessToken = await signAccessToken(admin.id, admin.username, sessionId);
+      const refreshToken = await signRefreshToken(admin.id, refreshJti, familyId);
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+      await createRefreshSession({
+        id: refreshJti,
+        adminId: admin.id,
+        tokenHash: sha256Hex(refreshToken),
+        tokenFamily: familyId,
+        ipAddress: clientIp,
+        userAgent: String(req.headers['user-agent'] || 'unknown').slice(0, 200),
+        expiresAt,
+      });
+
+      res.clearCookie('vc_setup_token', {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        partitioned: true,
+        path: '/',
+      });
+      setAuthCookies(res, { accessToken, refreshToken });
+
+      await writeAuditLog({
+        actorIp: clientIp,
+        action: 'ADMIN_INITIALIZED',
+        severity: 'CRITICAL',
+        status: 'SUCCESS',
+        metadata: { username: admin.username, whitelistCurrentIp },
+      });
+
+      res.json({
+        success: true,
+        username: admin.username,
+      });
+    } catch (error) {
+      console.error('Setup complete error:', error);
+      res.status(500).json({ error: 'Admin hisobini yaratishda xatolik yuz berdi.' });
+    }
+  });
+
+  // 4. Login Step 1: Username & Password -> Issues short PreAuth cookie for 2FA
+  router.post('/auth/login', enforceIpWhitelist, authRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = normalizeClientIp(req);
+    try {
+      const admin = await getAdminAccount();
+      if (!admin) {
+        res.status(400).json({ error: 'Tizim hali sozlanmagan. Onboarding jarayonini yakunlang.' });
+        return;
+      }
+
+      if (admin.locked_until && new Date(admin.locked_until).getTime() > Date.now()) {
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'LOGIN_LOCKED_ATTEMPT',
+          severity: 'WARN',
+          status: 'DENIED',
+        });
+        res.status(423).json({
+          error: "Hisob vaqtincha bloklangan (ko'p xato urinish). Birozdan so'ng urinib ko'ring.",
+        });
+        return;
+      }
+
+      const username = String(req.body?.username || '').trim();
+      const password = String(req.body?.password || '');
+
+      const validUser = username === admin.username;
+      const validPass = validUser ? await verifyPassword(password, admin.password_hash) : false;
+
+      if (!validUser || !validPass) {
+        const nextAttempts = admin.failed_attempts + 1;
+        const lockedUntil = nextAttempts >= 5 ? new Date(Date.now() + 10 * 60 * 1000).toISOString() : null;
+        await updateAdminAuthFailures(admin.id, nextAttempts, lockedUntil);
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'LOGIN_PASSWORD_FAILED',
+          severity: nextAttempts >= 5 ? 'CRITICAL' : 'WARN',
+          status: 'DENIED',
+          metadata: { attempts: nextAttempts },
+        });
+        res.status(401).json({ error: "Login yoki parol noto'g'ri." });
+        return;
+      }
+
+      await updateAdminAuthFailures(admin.id, 0, null);
+      const preAuthToken = await signPreAuthToken(admin.id, admin.username);
+      setAuthCookies(res, { preAuthToken });
+
+      await writeAuditLog({
+        actorIp: clientIp,
+        action: 'LOGIN_PASSWORD_VERIFIED',
+        severity: 'INFO',
+        status: 'SUCCESS',
+      });
+
+      res.json({
+        requires2fa: true,
+        username: admin.username,
+      });
+    } catch (error) {
+      console.error('Login error:', error);
+      res.status(500).json({ error: 'Kirishda ichki xatolik yuz berdi.' });
+    }
+  });
+
+  // 5. Login Step 2: Mandatory TOTP 2FA Verification -> Access + Refresh Cookies
+  router.post('/auth/verify-2fa', enforceIpWhitelist, authRateLimiter, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = normalizeClientIp(req);
+    try {
+      const preAuthCookie = req.cookies?.vc_preauth_token as string | undefined;
+      if (!preAuthCookie) {
+        res.status(401).json({ error: 'Avval login va parolni kiriting.' });
+        return;
+      }
+
+      const preClaims = await verifyPreAuthToken(preAuthCookie);
+      if (!preClaims) {
+        res.status(401).json({ error: '2FA bosqichi muddati tugagan. Qaytadan kiring.' });
+        return;
+      }
+
+      const admin = await getAdminAccount();
+      if (!admin || String(admin.id) !== preClaims.sub) {
+        res.status(401).json({ error: 'Administrator topilmadi.' });
+        return;
+      }
+
+      if (admin.locked_until && new Date(admin.locked_until).getTime() > Date.now()) {
+        res.status(423).json({ error: 'Hisob vaqtincha bloklangan.' });
+        return;
+      }
+
+      const totpCode = String(req.body?.totpCode || '').replace(/\s+/g, '');
+      if (!/^\d{6}$/.test(totpCode)) {
+        res.status(400).json({ error: '6 xonali Google Authenticator kodini kiriting.' });
+        return;
+      }
+
+      // Decrypt TOTP secret in memory only
+      const totpSecret = decryptSecret({
+        ciphertext: admin.totp_secret_encrypted,
+        iv: admin.totp_iv,
+        authTag: admin.totp_auth_tag,
+      });
+
+      const totpResult = await verifyTotp({ secret: totpSecret, token: totpCode });
+      if (!totpResult.valid) {
+        const nextAttempts = admin.failed_attempts + 1;
+        const lockedUntil = nextAttempts >= 5 ? new Date(Date.now() + 10 * 60 * 1000).toISOString() : null;
+        await updateAdminAuthFailures(admin.id, nextAttempts, lockedUntil);
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'LOGIN_2FA_FAILED',
+          severity: 'CRITICAL',
+          status: 'DENIED',
+          metadata: { attempts: nextAttempts },
+        });
+        res.status(401).json({ error: "2FA tasdiqlash kodi noto'g'ri." });
+        return;
+      }
+
+      await updateAdminAuthFailures(admin.id, 0, null);
+
+      const sessionId = generateSessionUuid();
+      const familyId = generateSessionUuid();
+      const refreshJti = generateSessionUuid();
+      const accessToken = await signAccessToken(admin.id, admin.username, sessionId);
+      const refreshToken = await signRefreshToken(admin.id, refreshJti, familyId);
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+      await createRefreshSession({
+        id: refreshJti,
+        adminId: admin.id,
+        tokenHash: sha256Hex(refreshToken),
+        tokenFamily: familyId,
+        ipAddress: clientIp,
+        userAgent: String(req.headers['user-agent'] || 'unknown').slice(0, 200),
+        expiresAt,
+      });
+
+      res.clearCookie('vc_preauth_token', {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        partitioned: true,
+        path: '/',
+      });
+      setAuthCookies(res, { accessToken, refreshToken });
+
+      await writeAuditLog({
+        actorIp: clientIp,
+        action: 'LOGIN_2FA_SUCCESS',
+        severity: 'INFO',
+        status: 'SUCCESS',
+        metadata: { username: admin.username },
+      });
+
+      res.json({
+        authenticated: true,
+        username: admin.username,
+      });
+    } catch (error) {
+      console.error('Verify 2FA error:', error);
+      res.status(500).json({ error: '2FA tekshiruvida xatolik yuz berdi.' });
+    }
+  });
+
+  // 6. Refresh Token Rotation
+  router.post('/auth/refresh', enforceIpWhitelist, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = normalizeClientIp(req);
+    try {
+      const refreshCookie = req.cookies?.vc_refresh_token as string | undefined;
+      if (!refreshCookie) {
+        res.status(401).json({ error: 'Refresh token mavjud emas.' });
+        return;
+      }
+
+      const claims = await verifyRefreshToken(refreshCookie);
+      if (!claims) {
+        clearAuthCookies(res);
+        res.status(401).json({ error: 'Yaroqsiz refresh token.' });
+        return;
+      }
+
+      const tokenHash = sha256Hex(refreshCookie);
+      const session = await getRefreshSessionByHash(tokenHash);
+      if (!session) {
+        clearAuthCookies(res);
+        res.status(401).json({ error: 'Sessiya topilmadi.' });
+        return;
+      }
+
+      if (session.revoked) {
+        await revokeRefreshFamily(session.token_family);
+        clearAuthCookies(res);
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'REFRESH_TOKEN_REUSE_DETECTED',
+          severity: 'CRITICAL',
+          status: 'DENIED',
+          metadata: { family: session.token_family },
+        });
+        res.status(401).json({ error: "Xavfsizlik buzilishi aniqlandi: sessiya oilasi bloklandi." });
+        return;
+      }
+
+      if (new Date(session.expires_at).getTime() <= Date.now()) {
+        clearAuthCookies(res);
+        res.status(401).json({ error: 'Sessiya muddati tugagan.' });
+        return;
+      }
+
+      const admin = await getAdminAccount();
+      if (!admin || admin.id !== session.admin_id) {
+        clearAuthCookies(res);
+        res.status(401).json({ error: 'Administrator topilmadi.' });
+        return;
+      }
+
+      await revokeRefreshSessionById(session.id);
+
+      const newSessionId = generateSessionUuid();
+      const newRefreshJti = generateSessionUuid();
+      const newAccessToken = await signAccessToken(admin.id, admin.username, newSessionId);
+      const newRefreshToken = await signRefreshToken(admin.id, newRefreshJti, session.token_family);
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+      await createRefreshSession({
+        id: newRefreshJti,
+        adminId: admin.id,
+        tokenHash: sha256Hex(newRefreshToken),
+        tokenFamily: session.token_family,
+        ipAddress: clientIp,
+        userAgent: String(req.headers['user-agent'] || 'unknown').slice(0, 200),
+        expiresAt,
+      });
+
+      setAuthCookies(res, { accessToken: newAccessToken, refreshToken: newRefreshToken });
+      res.json({ refreshed: true, username: admin.username });
+    } catch (error) {
+      console.error('Refresh error:', error);
+      res.status(500).json({ error: 'Tokenni yangilashda xatolik.' });
+    }
+  });
+
+  // 7. Logout
+  router.post('/auth/logout', async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = normalizeClientIp(req);
+    try {
+      const refreshCookie = req.cookies?.vc_refresh_token as string | undefined;
+      if (refreshCookie) {
+        const session = await getRefreshSessionByHash(sha256Hex(refreshCookie));
+        if (session) {
+          await revokeRefreshSessionById(session.id);
+        }
+      }
+      clearAuthCookies(res);
+      await writeAuditLog({
+        actorIp: clientIp,
+        action: 'ADMIN_LOGOUT',
+        severity: 'INFO',
+        status: 'SUCCESS',
+      });
+      res.json({ success: true });
+    } catch (error) {
+      console.error('Logout error:', error);
+      clearAuthCookies(res);
+      res.json({ success: true });
+    }
+  });
+
+  // --- PROTECTED ROUTES BELOW ---
+
+  // 8. List Projects + Masked Key Tiers
+  router.get('/projects', enforceIpWhitelist, requireAdminAuth, async (_req: AuthenticatedRequest, res: Response) => {
+    try {
+      const [projects, allKeys] = await Promise.all([listProjects(), getAllProjectKeys()]);
+      const keysByProject = new Map<number, typeof allKeys>();
+      for (const key of allKeys) {
+        const arr = keysByProject.get(key.project_id) ?? [];
+        arr.push(key);
+        keysByProject.set(key.project_id, arr);
+      }
+
+      const payload = projects.map((p) => {
+        const keys = keysByProject.get(p.id) ?? [];
+        const ro = keys.find((k) => k.access_level === 'READ_ONLY');
+        const adm = keys.find((k) => k.access_level === 'ADMIN_CONTROL');
+        return {
+          id: p.id,
+          name: p.name,
+          type: p.type,
+          apiBaseUrl: p.api_base_url,
+          isSimulator: p.is_simulator,
+          status: p.status,
+          lastLatencyMs: p.last_latency_ms,
+          lastCheckedAt: p.last_checked_at,
+          createdAt: p.created_at,
+          keys: {
+            readOnly: ro
+              ? { exists: true, isActive: ro.is_active, fingerprint: ro.key_fingerprint, revokedAt: ro.revoked_at }
+              : { exists: false, isActive: false, fingerprint: null, revokedAt: null },
+            adminControl: adm
+              ? { exists: true, isActive: adm.is_active, fingerprint: adm.key_fingerprint, revokedAt: adm.revoked_at }
+              : { exists: false, isActive: false, fingerprint: null, revokedAt: null },
+          },
+        };
+      });
+
+      res.json({ projects: payload });
+    } catch (error) {
+      console.error('List projects error:', error);
+      res.status(500).json({ error: "Loyihalar ro'yxatini yuklashda xatolik." });
+    }
+  });
+
+  // 9. Create New Project (Encrypts API Keys with AES-256-GCM)
+  router.post('/projects', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = req.clientIp || normalizeClientIp(req);
+    try {
+      const name = String(req.body?.name || '').trim().slice(0, 120);
+      const type = String(req.body?.type || '').trim() as ProjectType;
+      const isSimulator = Boolean(req.body?.isSimulator);
+      const rawUrl = String(req.body?.apiBaseUrl || '').trim();
+      const readOnlyKey = String(req.body?.readOnlyKey || '').trim();
+      const adminControlKey = String(req.body?.adminControlKey || '').trim();
+
+      if (!name || name.length < 2) {
+        res.status(400).json({ error: "Loyiha nomi kamida 2 belgidan iborat bo'lishi kerak." });
+        return;
+      }
+      if (!['telegram_bot', 'web_app', 'website'].includes(type)) {
+        res.status(400).json({ error: "Loyiha turi noto'g'ri." });
+        return;
+      }
+      if (!readOnlyKey && !adminControlKey) {
+        res.status(400).json({ error: 'Kamida bitta API kalit (READ_ONLY yoki ADMIN_CONTROL) kiritilishi shart.' });
+        return;
+      }
+
+      let finalUrl = rawUrl;
+      if (isSimulator) {
+        const slugBase = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28) || 'node';
+        const slug = `${slugBase}-${crypto.randomBytes(2).toString('hex')}`;
+        finalUrl = `/sim/${slug}`;
+        registerCustomSimulatorNode({
+          slug,
+          displayName: name,
+          kind: type,
+          readOnlyKey: readOnlyKey || undefined,
+          adminControlKey: adminControlKey || undefined,
+        });
+      } else {
+        const check = validateExternalUrl(rawUrl);
+        if (!check.valid || !check.normalized) {
+          res.status(400).json({ error: check.reason || "API URL manzili noto'g'ri." });
+          return;
+        }
+        finalUrl = check.normalized;
+      }
+
+      const project = await createProjectRecord({
+        name,
+        type,
+        apiBaseUrl: finalUrl,
+        isSimulator,
+        readOnlyKey: readOnlyKey || undefined,
+        adminControlKey: adminControlKey || undefined,
+      });
+
+      await writeAuditLog({
+        actorIp: clientIp,
+        action: 'PROJECT_CREATED',
+        targetProjectId: project.id,
+        severity: 'INFO',
+        status: 'SUCCESS',
+        metadata: {
+          name: project.name,
+          type: project.type,
+          hasReadOnly: Boolean(readOnlyKey),
+          hasAdminControl: Boolean(adminControlKey),
+        },
+      });
+
+      res.status(201).json({ project });
+    } catch (error) {
+      console.error('Create project error:', error);
+      res.status(500).json({ error: "Yangi loyihani qo'shishda xatolik." });
+    }
+  });
+
+  // 10. Rotate / Update / Toggle Project API Key
+  router.patch('/projects/:id/keys', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = req.clientIp || normalizeClientIp(req);
+    try {
+      const projectId = Number(req.params.id);
+      const project = await getProjectById(projectId);
+      if (!project) {
+        res.status(404).json({ error: 'Loyiha topilmadi.' });
+        return;
+      }
+
+      const accessLevel = String(req.body?.accessLevel || '');
+      if (accessLevel !== 'READ_ONLY' && accessLevel !== 'ADMIN_CONTROL') {
+        res.status(400).json({ error: "Kalit darajasi READ_ONLY yoki ADMIN_CONTROL bo'lishi kerak." });
+        return;
+      }
+
+      const newPlainKey = typeof req.body?.plainKey === 'string' ? req.body.plainKey.trim() : '';
+      if (newPlainKey) {
+        await upsertProjectKey({ projectId, accessLevel, plainKey: newPlainKey });
+        if (project.is_simulator && project.api_base_url.startsWith('/sim/')) {
+          syncSimulatorKey(project.api_base_url.slice(5), accessLevel, newPlainKey);
+        }
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'API_KEY_ROTATED',
+          targetProjectId: projectId,
+          severity: 'WARN',
+          status: 'SUCCESS',
+          metadata: { accessLevel },
+        });
+      } else if (typeof req.body?.isActive === 'boolean') {
+        await setProjectKeyActive(projectId, accessLevel, req.body.isActive);
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: req.body.isActive ? 'API_KEY_ENABLED' : 'API_KEY_REVOKED',
+          targetProjectId: projectId,
+          severity: 'WARN',
+          status: 'SUCCESS',
+          metadata: { accessLevel },
+        });
+      } else {
+        res.status(400).json({ error: "Yangi kalit yoki holat o'zgarishi yuborilmadi." });
+        return;
+      }
+
+      res.json({ success: true });
+    } catch (error) {
+      console.error('Update key error:', error);
+      res.status(500).json({ error: 'API kalitni yangilashda xatolik.' });
+    }
+  });
+
+  // 11. Delete Project
+  router.delete('/projects/:id', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = req.clientIp || normalizeClientIp(req);
+    try {
+      const projectId = Number(req.params.id);
+      const project = await getProjectById(projectId);
+      if (!project) {
+        res.status(404).json({ error: 'Loyiha topilmadi.' });
+        return;
+      }
+      await deleteProjectRecord(projectId);
+      await writeAuditLog({
+        actorIp: clientIp,
+        action: 'PROJECT_DELETED',
+        targetProjectId: projectId,
+        severity: 'WARN',
+        status: 'SUCCESS',
+        metadata: { name: project.name },
+      });
+      res.json({ success: true });
+    } catch (error) {
+      console.error('Delete project error:', error);
+      res.status(500).json({ error: "Loyihani o'chirishda xatolik." });
+    }
+  });
+
+  // 12. Proxy READ_ONLY Telemetry & Logs (Decrypts key in memory ONLY)
+  router.get('/projects/:id/telemetry', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = req.clientIp || normalizeClientIp(req);
+    try {
+      const securityState = await getSecurityState();
+      const projectId = Number(req.params.id);
+      const project = await getProjectById(projectId);
+      if (!project) {
+        res.status(404).json({ error: 'Loyiha topilmadi.' });
+        return;
+      }
+
+      if (securityState.kill_switch_active) {
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'PROXY_BLOCKED_KILL_SWITCH',
+          targetProjectId: projectId,
+          severity: 'CRITICAL',
+          status: 'DENIED',
+        });
+        res.status(503).json({
+          error: 'Favqulodda Kill Switch faol: barcha tashqi API aloqalari uzilgan.',
+          locked: true,
+        });
+        return;
+      }
+
+      const keys = await getProjectKeys(projectId);
+      const activeReadKey =
+        keys.find((k) => k.access_level === 'READ_ONLY' && k.is_active) ||
+        keys.find((k) => k.access_level === 'ADMIN_CONTROL' && k.is_active);
+
+      if (!activeReadKey) {
+        await updateProjectStatus(projectId, 'locked', null);
+        res.status(403).json({ error: "Ushbu loyiha uchun faol READ_ONLY API kalit topilmadi." });
+        return;
+      }
+
+      const plainKey = decryptSecret({
+        ciphertext: activeReadKey.encrypted_key,
+        iv: activeReadKey.iv,
+        authTag: activeReadKey.auth_tag,
+      });
+
+      const result = await dispatchToProjectNode({
+        baseUrl: project.api_base_url,
+        isSimulator: project.is_simulator,
+        path: '/status',
+        method: 'GET',
+        apiKey: plainKey,
+        accessLevel: activeReadKey.access_level,
+        localPort: getPort(),
+      });
+
+      const nextStatus = result.ok ? 'online' : 'offline';
+      await updateProjectStatus(projectId, nextStatus, result.latencyMs);
+
+      if (!result.ok) {
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'TELEMETRY_PROXY_FAILED',
+          targetProjectId: projectId,
+          severity: 'WARN',
+          status: 'ERROR',
+          metadata: { status: result.status },
+        });
+        res.status(502).json({
+          error: String(result.data?.error || 'Tashqi loyiha javob bermadi.'),
+          latencyMs: result.latencyMs,
+          status: 'offline',
+        });
+        return;
+      }
+
+      res.json({
+        status: 'online',
+        latencyMs: result.latencyMs,
+        usedAccessLevel: activeReadKey.access_level,
+        telemetry: result.data,
+      });
+    } catch (error) {
+      console.error('Telemetry proxy error:', error);
+      res.status(500).json({ error: 'Telemetriya so\'rovini bajarishda xatolik.' });
+    }
+  });
+
+  // 13. Proxy ADMIN_CONTROL Actions (Toggle, Broadcast, Settings)
+  router.post('/projects/:id/control', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = req.clientIp || normalizeClientIp(req);
+    try {
+      const securityState = await getSecurityState();
+      const projectId = Number(req.params.id);
+      const project = await getProjectById(projectId);
+      if (!project) {
+        res.status(404).json({ error: 'Loyiha topilmadi.' });
+        return;
+      }
+
+      if (securityState.kill_switch_active) {
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'CONTROL_BLOCKED_KILL_SWITCH',
+          targetProjectId: projectId,
+          severity: 'CRITICAL',
+          status: 'DENIED',
+        });
+        res.status(503).json({
+          error: 'Kill Switch faol: boshqaruv buyruqlari bloklangan.',
+        });
+        return;
+      }
+
+      const keys = await getProjectKeys(projectId);
+      const adminKey = keys.find((k) => k.access_level === 'ADMIN_CONTROL' && k.is_active);
+      if (!adminKey) {
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'ADMIN_CONTROL_UNAUTHORIZED_TIER',
+          targetProjectId: projectId,
+          severity: 'WARN',
+          status: 'DENIED',
+        });
+        res.status(403).json({
+          error: "Ushbu loyihada faol ADMIN_CONTROL kaliti mavjud emas (faqat READ_ONLY ruxsat).",
+        });
+        return;
+      }
+
+      const command = String(req.body?.command || '');
+      let path = '';
+      let method: 'POST' | 'PATCH' = 'POST';
+      let auditAction = 'ADMIN_CONTROL_COMMAND';
+
+      if (command === 'toggle') {
+        path = '/control/toggle';
+        method = 'POST';
+        auditAction = req.body?.running ? 'NODE_STARTED' : 'NODE_STOPPED';
+      } else if (command === 'broadcast') {
+        path = '/control/broadcast';
+        method = 'POST';
+        auditAction = 'MESSAGE_DISPATCHED';
+      } else if (command === 'settings') {
+        path = '/control/settings';
+        method = 'PATCH';
+        auditAction = 'NODE_SETTINGS_UPDATED';
+      } else {
+        res.status(400).json({ error: "Noma'lum boshqaruv buyrug'i." });
+        return;
+      }
+
+      // Decrypt ADMIN_CONTROL key in RAM strictly for this request
+      const plainAdminKey = decryptSecret({
+        ciphertext: adminKey.encrypted_key,
+        iv: adminKey.iv,
+        authTag: adminKey.auth_tag,
+      });
+
+      const result = await dispatchToProjectNode({
+        baseUrl: project.api_base_url,
+        isSimulator: project.is_simulator,
+        path,
+        method,
+        apiKey: plainAdminKey,
+        accessLevel: 'ADMIN_CONTROL',
+        body: req.body?.payload ?? {},
+        localPort: getPort(),
+      });
+
+      await writeAuditLog({
+        actorIp: clientIp,
+        action: auditAction,
+        targetProjectId: projectId,
+        severity: result.ok ? 'INFO' : 'WARN',
+        status: result.ok ? 'SUCCESS' : 'ERROR',
+        metadata: { command, httpStatus: result.status },
+      });
+
+      if (!result.ok) {
+        res.status(result.status >= 400 ? result.status : 502).json({
+          error: String(result.data?.error || 'Boshqaruv buyrug\'i bajarilmadi.'),
+        });
+        return;
+      }
+
+      res.json({
+        success: true,
+        latencyMs: result.latencyMs,
+        result: result.data,
+      });
+    } catch (error) {
+      console.error('Control proxy error:', error);
+      res.status(500).json({ error: 'Boshqaruv buyrug\'ini yuborishda xatolik.' });
+    }
+  });
+
+  // 14. Emergency Kill Switch: Immediate Global Lockdown
+  router.post(
+    '/security/kill-switch/activate',
+    enforceIpWhitelist,
+    requireAdminAuth,
+    sensitiveRateLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const clientIp = req.clientIp || normalizeClientIp(req);
+      try {
+        const reason = String(req.body?.reason || 'Favqulodda xavfsizlik izolatsiyasi (Admin Kill Switch)').trim().slice(0, 200);
+        await triggerKillSwitchInDb(reason);
+        setAllSimulatorsRevoked(true);
+
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'KILL_SWITCH_TRIGGERED',
+          severity: 'CRITICAL',
+          status: 'SUCCESS',
+          metadata: { reason },
+        });
+
+        res.json({
+          success: true,
+          killSwitchActive: true,
+          reason,
+        });
+      } catch (error) {
+        console.error('Kill switch activate error:', error);
+        res.status(500).json({ error: 'Kill Switch mexanizmini ishga tushirishda xatolik.' });
+      }
+    }
+  );
+
+  // 15. Restore From Kill Switch (Requires Password + TOTP 2FA Verification)
+  router.post(
+    '/security/kill-switch/restore',
+    enforceIpWhitelist,
+    requireAdminAuth,
+    sensitiveRateLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const clientIp = req.clientIp || normalizeClientIp(req);
+      try {
+        const admin = await getAdminAccount();
+        if (!admin) {
+          res.status(401).json({ error: 'Admin hisobi topilmadi.' });
+          return;
+        }
+
+        const password = String(req.body?.password || '');
+        const totpCode = String(req.body?.totpCode || '').replace(/\s+/g, '');
+
+        const passOk = await verifyPassword(password, admin.password_hash);
+        if (!passOk) {
+          await writeAuditLog({
+            actorIp: clientIp,
+            action: 'KILL_SWITCH_RESTORE_DENIED',
+            severity: 'CRITICAL',
+            status: 'DENIED',
+            metadata: { reason: 'bad_password' },
+          });
+          res.status(401).json({ error: "Parol noto'g'ri." });
+          return;
+        }
+
+        const totpSecret = decryptSecret({
+          ciphertext: admin.totp_secret_encrypted,
+          iv: admin.totp_iv,
+          authTag: admin.totp_auth_tag,
+        });
+        const totpOk = await verifyTotp({ secret: totpSecret, token: totpCode });
+        if (!totpOk.valid) {
+          await writeAuditLog({
+            actorIp: clientIp,
+            action: 'KILL_SWITCH_RESTORE_DENIED',
+            severity: 'CRITICAL',
+            status: 'DENIED',
+            metadata: { reason: 'bad_totp' },
+          });
+          res.status(401).json({ error: "2FA tasdiqlash kodi noto'g'ri." });
+          return;
+        }
+
+        await restoreKillSwitchInDb();
+        setAllSimulatorsRevoked(false);
+
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'KILL_SWITCH_RESTORED',
+          severity: 'CRITICAL',
+          status: 'SUCCESS',
+        });
+
+        res.json({
+          success: true,
+          killSwitchActive: false,
+        });
+      } catch (error) {
+        console.error('Kill switch restore error:', error);
+        res.status(500).json({ error: 'Aloqani tiklashda xatolik yuz berdi.' });
+      }
+    }
+  );
+
+  // 16. IP Whitelist Management
+  router.get('/security/whitelist', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const [entries, state] = await Promise.all([listIpWhitelist(), getSecurityState()]);
+      res.json({
+        entries,
+        whitelistEnforced: state.whitelist_enforced,
+        currentIp: req.clientIp || normalizeClientIp(req),
+      });
+    } catch (error) {
+      console.error('List whitelist error:', error);
+      res.status(500).json({ error: "IP Whitelist ro'yxatini yuklashda xatolik." });
+    }
+  });
+
+  router.post('/security/whitelist', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = req.clientIp || normalizeClientIp(req);
+    try {
+      const ipOrCidr = String(req.body?.ipOrCidr || '').trim();
+      const label = String(req.body?.label || 'Admin Qurilma').trim().slice(0, 80);
+
+      if (!isValidIpOrCidr(ipOrCidr)) {
+        res.status(400).json({ error: "Noto'g'ri IPv4/IPv6 manzil yoki CIDR formati (masalan 203.0.113.10 yoki 10.0.0.0/24)." });
+        return;
+      }
+
+      const entry = await addIpWhitelistEntry(ipOrCidr, label);
+      await writeAuditLog({
+        actorIp: clientIp,
+        action: 'IP_WHITELIST_ADDED',
+        severity: 'WARN',
+        status: 'SUCCESS',
+        metadata: { ipOrCidr, label },
+      });
+
+      res.status(201).json({ entry });
+    } catch (error) {
+      console.error('Add whitelist error:', error);
+      res.status(500).json({ error: "IP manzilni qo'shishda xatolik." });
+    }
+  });
+
+  router.patch('/security/whitelist/enforce', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = req.clientIp || normalizeClientIp(req);
+    try {
+      const enforced = Boolean(req.body?.enforced);
+      if (enforced) {
+        const entries = await listIpWhitelist();
+        const active = entries.filter((e) => e.is_active);
+        if (active.length === 0) {
+          res.status(400).json({ error: "Himoyani yoqishdan oldin kamida bitta IP manzilni (masalan joriy IPingizni) qo'shing." });
+          return;
+        }
+      }
+      await setWhitelistEnforced(enforced);
+      await writeAuditLog({
+        actorIp: clientIp,
+        action: enforced ? 'IP_WHITELIST_ENFORCED' : 'IP_WHITELIST_RELAXED',
+        severity: 'CRITICAL',
+        status: 'SUCCESS',
+      });
+      res.json({ success: true, whitelistEnforced: enforced });
+    } catch (error) {
+      console.error('Toggle whitelist enforce error:', error);
+      res.status(500).json({ error: 'Whitelist rejimini o\'zgartirishda xatolik.' });
+    }
+  });
+
+  router.delete('/security/whitelist/:id', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = req.clientIp || normalizeClientIp(req);
+    try {
+      const id = Number(req.params.id);
+      await deleteIpWhitelistEntry(id);
+      await writeAuditLog({
+        actorIp: clientIp,
+        action: 'IP_WHITELIST_REMOVED',
+        severity: 'WARN',
+        status: 'SUCCESS',
+        metadata: { id },
+      });
+      res.json({ success: true });
+    } catch (error) {
+      console.error('Delete whitelist error:', error);
+      res.status(500).json({ error: "IP manzilni o'chirishda xatolik." });
+    }
+  });
+
+  // 17. Audit Logs
+  router.get('/audit-logs', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const severity = typeof req.query.severity === 'string' ? req.query.severity : undefined;
+      const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 100;
+      const logs = await listAuditLogs({ severity, limit });
+      res.json({ logs });
+    } catch (error) {
+      console.error('List audit logs error:', error);
+      res.status(500).json({ error: 'Audit loglarni yuklashda xatolik.' });
+    }
+  });
+
+  return router;
+}

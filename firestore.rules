@@ -1,0 +1,131 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    function isValidAdminRegistry(data) {
+      return data.keys().hasAll(['ownerId', 'email', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'email', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.email is string
+        && data.email.size() >= 3 && data.email.size() <= 200
+        && data.email == request.auth.token.email
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSyncedProject(data) {
+      return data.keys().hasAll(['ownerId', 'localProjectId', 'name', 'type', 'apiBaseUrl', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'localProjectId', 'name', 'type', 'apiBaseUrl', 'status', 'createdAt', 'updatedAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.localProjectId is int
+        && data.localProjectId > 0
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.type is string && data.type in ['telegram_bot', 'web_app', 'website']
+        && data.apiBaseUrl is string && data.apiBaseUrl.size() >= 1 && data.apiBaseUrl.size() <= 500
+        && data.status is string && data.status in ['online', 'offline', 'locked']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSyncedAuditLog(data) {
+      return data.keys().hasAll(['ownerId', 'action', 'severity', 'status', 'actorIp', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'action', 'severity', 'status', 'actorIp', 'createdAt'])
+        && data.ownerId is string
+        && data.ownerId == request.auth.uid
+        && data.ownerId.size() >= 1 && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 80
+        && data.severity is string && data.severity in ['INFO', 'WARN', 'CRITICAL']
+        && data.status is string && data.status in ['SUCCESS', 'DENIED', 'ERROR']
+        && data.actorIp is string && data.actorIp.size() >= 1 && data.actorIp.size() <= 64
+        && data.createdAt is timestamp;
+    }
+
+    // Health connection check document (read-only ping)
+    match /test/connection {
+      allow get: if isSignedIn();
+    }
+
+    // Verified Admin Registry
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && adminId == request.auth.uid;
+      allow list: if false;
+      allow create: if isSignedIn()
+        && isValidId(adminId)
+        && adminId == request.auth.uid
+        && request.auth.token.email == 'xudoyberdiyevmuhammadrizo069@gmail.com'
+        && isValidAdminRegistry(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Cloud-synced projects (strictly owner-scoped, never stores API keys)
+    match /syncedProjects/{projectId} {
+      allow get: if isSignedIn() && isValidId(projectId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(projectId)
+        && isAdmin()
+        && isValidSyncedProject(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(projectId)
+        && isAdmin()
+        && isOwner(existing().ownerId)
+        && isValidSyncedProject(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'apiBaseUrl', 'status', 'updatedAt']);
+      allow delete: if isSignedIn() && isValidId(projectId) && isAdmin() && isOwner(existing().ownerId);
+    }
+
+    // Cloud-synced immutable audit logs (append-only for owner admin)
+    match /syncedAuditLogs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(logId)
+        && isAdmin()
+        && isValidSyncedAuditLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}
