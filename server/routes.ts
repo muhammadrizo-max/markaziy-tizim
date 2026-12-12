@@ -41,6 +41,7 @@ import {
   setWhitelistEnforced,
   triggerKillSwitchInDb,
   updateAdminAuthFailures,
+  updateProjectManifest,
   updateProjectStatus,
   upsertProjectKey,
   writeAuditLog,
@@ -53,16 +54,98 @@ import {
   isValidIpOrCidr,
   normalizeClientIp,
   requireAdminAuth,
+  sanitizeManifestEndpoint,
   setAuthCookies,
   validateExternalUrl,
   type AuthenticatedRequest,
 } from './security.ts';
+import {
+  getSimulatorManifest,
+  normalizeManifest,
+  parseStoredManifest,
+  type ProjectManifest,
+} from './manifest.ts';
 import {
   dispatchToProjectNode,
   registerCustomSimulatorNode,
   setAllSimulatorsRevoked,
   syncSimulatorKey,
 } from './simulators.ts';
+
+async function probeNodeStatusAndManifest(params: {
+  baseUrl: string;
+  isSimulator: boolean;
+  apiKey: string;
+  accessLevel: 'READ_ONLY' | 'ADMIN_CONTROL';
+  localPort: number;
+}): Promise<{
+  ok: boolean;
+  status: number;
+  latencyMs: number;
+  telemetry?: Record<string, unknown>;
+  manifest: ProjectManifest | null;
+  manifestError?: string;
+  error?: string;
+}> {
+  const statusRes = await dispatchToProjectNode({
+    baseUrl: params.baseUrl,
+    isSimulator: params.isSimulator,
+    path: '/status',
+    method: 'GET',
+    apiKey: params.apiKey,
+    accessLevel: params.accessLevel,
+    localPort: params.localPort,
+  });
+
+  if (!statusRes.ok) {
+    return {
+      ok: false,
+      status: statusRes.status,
+      latencyMs: statusRes.latencyMs,
+      manifest: null,
+      error: String(statusRes.data?.error || 'Tashqi loyiha javob bermadi.'),
+    };
+  }
+
+  let manifest: ProjectManifest | null = null;
+  let manifestError: string | undefined;
+
+  if (statusRes.data && statusRes.data.manifest !== undefined) {
+    const check = normalizeManifest(statusRes.data.manifest);
+    if (check.valid && check.manifest) {
+      manifest = check.manifest;
+    } else {
+      manifestError = check.error;
+    }
+  } else {
+    const manifestRes = await dispatchToProjectNode({
+      baseUrl: params.baseUrl,
+      isSimulator: params.isSimulator,
+      path: '/manifest',
+      method: 'GET',
+      apiKey: params.apiKey,
+      accessLevel: params.accessLevel,
+      localPort: params.localPort,
+    });
+    if (manifestRes.ok) {
+      const check = normalizeManifest(manifestRes.data);
+      if (check.valid && check.manifest) {
+        manifest = check.manifest;
+      } else {
+        manifestError = check.error;
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    status: statusRes.status,
+    latencyMs: statusRes.latencyMs,
+    telemetry: statusRes.data,
+    manifest,
+    manifestError,
+  };
+}
 
 export function createApiRouter(getPort: () => number) {
   const router = express.Router();
@@ -580,6 +663,7 @@ export function createApiRouter(getPort: () => number) {
           status: p.status,
           lastLatencyMs: p.last_latency_ms,
           lastCheckedAt: p.last_checked_at,
+          manifest: parseStoredManifest(p.manifest_json),
           createdAt: p.created_at,
           keys: {
             readOnly: ro
@@ -599,6 +683,129 @@ export function createApiRouter(getPort: () => number) {
     }
   });
 
+  // 8.5. Test Manifest & Connectivity before connecting a project
+  router.post(
+    '/projects/test-manifest',
+    enforceIpWhitelist,
+    requireAdminAuth,
+    sensitiveRateLimiter,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const clientIp = req.clientIp || normalizeClientIp(req);
+      try {
+        const isSimulator = Boolean(req.body?.isSimulator);
+        const type = String(req.body?.type || 'telegram_bot').trim() as ProjectType;
+        const rawUrl = String(req.body?.apiBaseUrl || '').trim();
+        const apiKey = String(req.body?.apiKey || '').trim();
+        const customManifestRaw = req.body?.customManifest;
+
+        let validatedCustomManifest: ProjectManifest | null = null;
+        if (customManifestRaw !== undefined && customManifestRaw !== null && customManifestRaw !== '') {
+          let parsedInput: unknown = customManifestRaw;
+          if (typeof customManifestRaw === 'string') {
+            try {
+              parsedInput = JSON.parse(customManifestRaw);
+            } catch {
+              res.status(400).json({ error: "Manifest JSON sintaksisi noto'g'ri." });
+              return;
+            }
+          }
+          const check = normalizeManifest(parsedInput);
+          if (!check.valid || !check.manifest) {
+            res.status(400).json({ error: check.error || "Manifest JSON noto'g'ri." });
+            return;
+          }
+          validatedCustomManifest = check.manifest;
+        }
+
+        if (isSimulator) {
+          const validType: ProjectType = ['telegram_bot', 'web_app', 'website'].includes(type)
+            ? type
+            : 'telegram_bot';
+          const manifest = validatedCustomManifest ?? getSimulatorManifest(validType);
+          await writeAuditLog({
+            actorIp: clientIp,
+            action: 'MANIFEST_TESTED',
+            severity: 'INFO',
+            status: 'SUCCESS',
+            metadata: { mode: 'simulator', type: validType, actionsCount: manifest.actions.length },
+          });
+          res.json({
+            ok: true,
+            latencyMs: 2,
+            manifest,
+            telemetryPreview: {
+              running: true,
+              requestsToday: 1,
+              activeUsers: 1,
+              transportMode: validType === 'telegram_bot' ? 'webhook' : 'edge-cache',
+            },
+          });
+          return;
+        }
+
+        const urlCheck = validateExternalUrl(rawUrl);
+        if (!urlCheck.valid || !urlCheck.normalized) {
+          res.status(400).json({ error: urlCheck.reason || "API URL manzili noto'g'ri." });
+          return;
+        }
+        if (!apiKey) {
+          res.status(400).json({ error: 'Manifestni tekshirish uchun kamida bitta API kalit kiriting.' });
+          return;
+        }
+
+        const probe = await probeNodeStatusAndManifest({
+          baseUrl: urlCheck.normalized,
+          isSimulator: false,
+          apiKey,
+          accessLevel: 'READ_ONLY',
+          localPort: getPort(),
+        });
+
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'MANIFEST_TESTED',
+          severity: probe.ok ? 'INFO' : 'WARN',
+          status: probe.ok ? 'SUCCESS' : 'ERROR',
+          metadata: {
+            mode: 'external',
+            baseUrl: urlCheck.normalized,
+            httpStatus: probe.status,
+            actionsCount: probe.manifest?.actions.length ?? validatedCustomManifest?.actions.length ?? 0,
+          },
+        });
+
+        if (!probe.ok) {
+          res.status(502).json({
+            error: probe.error || 'Tashqi API tugunidan javob olinmadi.',
+            latencyMs: probe.latencyMs,
+          });
+          return;
+        }
+
+        const finalManifest = probe.manifest ?? validatedCustomManifest;
+        if (!finalManifest) {
+          res.status(422).json({
+            error:
+              probe.manifestError ||
+              "Tashqi tugun /status yoki /manifest javobida yaroqli 'actions' manifestini qaytarmadi.",
+            latencyMs: probe.latencyMs,
+          });
+          return;
+        }
+
+        res.json({
+          ok: true,
+          latencyMs: probe.latencyMs,
+          manifest: finalManifest,
+          telemetryPreview: probe.telemetry,
+        });
+      } catch (error) {
+        console.error('Test manifest error:', error);
+        res.status(500).json({ error: 'Manifestni tekshirishda ichki xatolik.' });
+      }
+    }
+  );
+
   // 9. Create New Project (Encrypts API Keys with AES-256-GCM)
   router.post('/projects', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
     const clientIp = req.clientIp || normalizeClientIp(req);
@@ -609,6 +816,7 @@ export function createApiRouter(getPort: () => number) {
       const rawUrl = String(req.body?.apiBaseUrl || '').trim();
       const readOnlyKey = String(req.body?.readOnlyKey || '').trim();
       const adminControlKey = String(req.body?.adminControlKey || '').trim();
+      const rawManifest = req.body?.manifest;
 
       if (!name || name.length < 2) {
         res.status(400).json({ error: "Loyiha nomi kamida 2 belgidan iborat bo'lishi kerak." });
@@ -623,17 +831,40 @@ export function createApiRouter(getPort: () => number) {
         return;
       }
 
+      let validatedManifest: ProjectManifest | undefined;
+      if (rawManifest !== undefined && rawManifest !== null && rawManifest !== '') {
+        let parsedManifestInput: unknown = rawManifest;
+        if (typeof rawManifest === 'string') {
+          try {
+            parsedManifestInput = JSON.parse(rawManifest);
+          } catch {
+            res.status(400).json({ error: "Kiritilgan manifest JSON formati noto'g'ri." });
+            return;
+          }
+        }
+        const mCheck = normalizeManifest(parsedManifestInput);
+        if (!mCheck.valid || !mCheck.manifest) {
+          res.status(400).json({ error: mCheck.error || "Manifest sxemasi noto'g'ri." });
+          return;
+        }
+        validatedManifest = mCheck.manifest;
+      }
+
       let finalUrl = rawUrl;
+      let finalManifest: ProjectManifest | undefined = validatedManifest;
+
       if (isSimulator) {
         const slugBase = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28) || 'node';
         const slug = `${slugBase}-${crypto.randomBytes(2).toString('hex')}`;
         finalUrl = `/sim/${slug}`;
+        finalManifest = validatedManifest ?? getSimulatorManifest(type, slug);
         registerCustomSimulatorNode({
           slug,
           displayName: name,
           kind: type,
           readOnlyKey: readOnlyKey || undefined,
           adminControlKey: adminControlKey || undefined,
+          manifest: finalManifest,
         });
       } else {
         const check = validateExternalUrl(rawUrl);
@@ -642,6 +873,19 @@ export function createApiRouter(getPort: () => number) {
           return;
         }
         finalUrl = check.normalized;
+
+        if (!finalManifest) {
+          const probe = await probeNodeStatusAndManifest({
+            baseUrl: finalUrl,
+            isSimulator: false,
+            apiKey: readOnlyKey || adminControlKey,
+            accessLevel: readOnlyKey ? 'READ_ONLY' : 'ADMIN_CONTROL',
+            localPort: getPort(),
+          });
+          if (probe.ok && probe.manifest) {
+            finalManifest = probe.manifest;
+          }
+        }
       }
 
       const project = await createProjectRecord({
@@ -651,6 +895,7 @@ export function createApiRouter(getPort: () => number) {
         isSimulator,
         readOnlyKey: readOnlyKey || undefined,
         adminControlKey: adminControlKey || undefined,
+        manifestJson: finalManifest ? JSON.stringify(finalManifest) : null,
       });
 
       await writeAuditLog({
@@ -664,10 +909,16 @@ export function createApiRouter(getPort: () => number) {
           type: project.type,
           hasReadOnly: Boolean(readOnlyKey),
           hasAdminControl: Boolean(adminControlKey),
+          manifestActions: finalManifest?.actions.length ?? 0,
         },
       });
 
-      res.status(201).json({ project });
+      res.status(201).json({
+        project: {
+          ...project,
+          manifest: finalManifest ?? null,
+        },
+      });
     } catch (error) {
       console.error('Create project error:', error);
       res.status(500).json({ error: "Yangi loyihani qo'shishda xatolik." });
@@ -791,17 +1042,21 @@ export function createApiRouter(getPort: () => number) {
         return;
       }
 
+      const urlCheck = validateExternalUrl(project.api_base_url);
+      if (!urlCheck.valid || !urlCheck.normalized) {
+        res.status(400).json({ error: urlCheck.reason || "Loyiha API manzili xavfsizlik tekshiruvidan o'tmadi." });
+        return;
+      }
+
       const plainKey = decryptSecret({
         ciphertext: activeReadKey.encrypted_key,
         iv: activeReadKey.iv,
         authTag: activeReadKey.auth_tag,
       });
 
-      const result = await dispatchToProjectNode({
-        baseUrl: project.api_base_url,
+      const result = await probeNodeStatusAndManifest({
+        baseUrl: urlCheck.normalized,
         isSimulator: project.is_simulator,
-        path: '/status',
-        method: 'GET',
         apiKey: plainKey,
         accessLevel: activeReadKey.access_level,
         localPort: getPort(),
@@ -810,7 +1065,7 @@ export function createApiRouter(getPort: () => number) {
       const nextStatus = result.ok ? 'online' : 'offline';
       await updateProjectStatus(projectId, nextStatus, result.latencyMs);
 
-      if (!result.ok) {
+      if (!result.ok || !result.telemetry) {
         await writeAuditLog({
           actorIp: clientIp,
           action: 'TELEMETRY_PROXY_FAILED',
@@ -820,22 +1075,219 @@ export function createApiRouter(getPort: () => number) {
           metadata: { status: result.status },
         });
         res.status(502).json({
-          error: String(result.data?.error || 'Tashqi loyiha javob bermadi.'),
+          error: result.error || 'Tashqi loyiha javob bermadi.',
           latencyMs: result.latencyMs,
           status: 'offline',
         });
         return;
       }
 
+      let activeManifest = result.manifest;
+      if (activeManifest) {
+        await updateProjectManifest(projectId, JSON.stringify(activeManifest));
+      } else {
+        activeManifest = parseStoredManifest(project.manifest_json);
+      }
+
       res.json({
         status: 'online',
         latencyMs: result.latencyMs,
         usedAccessLevel: activeReadKey.access_level,
-        telemetry: result.data,
+        telemetry: result.telemetry,
+        manifest: activeManifest,
       });
     } catch (error) {
       console.error('Telemetry proxy error:', error);
       res.status(500).json({ error: 'Telemetriya so\'rovini bajarishda xatolik.' });
+    }
+  });
+
+  // 12.5. Execute Dynamic Manifest Action (Enforces Scope, Endpoint Sanitization & SSRF Check)
+  router.post('/projects/:id/execute', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = req.clientIp || normalizeClientIp(req);
+    try {
+      const securityState = await getSecurityState();
+      const projectId = Number(req.params.id);
+      const project = await getProjectById(projectId);
+      if (!project) {
+        res.status(404).json({ error: 'Loyiha topilmadi.' });
+        return;
+      }
+
+      if (securityState.kill_switch_active) {
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'CONTROL_BLOCKED_KILL_SWITCH',
+          targetProjectId: projectId,
+          severity: 'CRITICAL',
+          status: 'DENIED',
+        });
+        res.status(503).json({
+          error: 'Kill Switch faol: barcha boshqaruv va proksi amallari bloklangan.',
+        });
+        return;
+      }
+
+      const urlCheck = validateExternalUrl(project.api_base_url);
+      if (!urlCheck.valid || !urlCheck.normalized) {
+        res.status(400).json({ error: urlCheck.reason || "Loyiha URL manzili xavfsizlik tekshiruvidan o'tmadi." });
+        return;
+      }
+
+      const actionId = String(req.body?.actionId || '').trim();
+      if (!actionId) {
+        res.status(400).json({ error: "Amal identifikatori (actionId) ko'rsatilmagan." });
+        return;
+      }
+
+      const keys = await getProjectKeys(projectId);
+      const activeReadKey = keys.find((k) => k.access_level === 'READ_ONLY' && k.is_active);
+      const activeAdminKey = keys.find((k) => k.access_level === 'ADMIN_CONTROL' && k.is_active);
+
+      let manifest = parseStoredManifest(project.manifest_json);
+      if (!manifest) {
+        const probeKey = activeReadKey || activeAdminKey;
+        if (probeKey) {
+          const plainProbeKey = decryptSecret({
+            ciphertext: probeKey.encrypted_key,
+            iv: probeKey.iv,
+            authTag: probeKey.auth_tag,
+          });
+          const probe = await probeNodeStatusAndManifest({
+            baseUrl: urlCheck.normalized,
+            isSimulator: project.is_simulator,
+            apiKey: plainProbeKey,
+            accessLevel: probeKey.access_level,
+            localPort: getPort(),
+          });
+          if (probe.ok && probe.manifest) {
+            manifest = probe.manifest;
+            await updateProjectManifest(projectId, JSON.stringify(manifest));
+          }
+        }
+      }
+
+      if (!manifest) {
+        res.status(422).json({ error: 'Ushbu loyiha uchun dinamik manifest topilmadi. Avval holatni yangilang.' });
+        return;
+      }
+
+      const action = manifest.actions.find((a) => a.id === actionId);
+      if (!action) {
+        res.status(404).json({ error: "Manifest sxemasida bunday boshqaruv amali topilmadi." });
+        return;
+      }
+
+      // Enforce API key tier strictly based on manifest scope
+      const selectedKey =
+        action.scope === 'ADMIN_CONTROL'
+          ? activeAdminKey
+          : activeReadKey || activeAdminKey;
+
+      if (!selectedKey) {
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'DYNAMIC_ACTION_DENIED',
+          targetProjectId: projectId,
+          severity: 'WARN',
+          status: 'DENIED',
+          metadata: {
+            actionId: action.id,
+            requiredScope: action.scope,
+            endpoint: action.endpoint,
+          },
+        });
+        res.status(403).json({
+          error:
+            action.scope === 'ADMIN_CONTROL'
+              ? "Ushbu amal ADMIN_CONTROL huquqini talab qiladi. Loyihada faol ADMIN_CONTROL kaliti mavjud emas (faqat READ_ONLY rejim)."
+              : "Ushbu loyiha uchun faol READ_ONLY API kaliti topilmadi.",
+        });
+        return;
+      }
+
+      const endpointCheck = sanitizeManifestEndpoint(action.endpoint);
+      if (!endpointCheck.valid || !endpointCheck.endpoint) {
+        res.status(400).json({ error: endpointCheck.reason || "Manifest endpointi xavfsiz emas." });
+        return;
+      }
+
+      const rawPayload = req.body?.payload;
+      const payloadObj: Record<string, unknown> =
+        rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
+          ? (rawPayload as Record<string, unknown>)
+          : {};
+
+      if (action.type === 'form' && action.fields) {
+        for (const field of action.fields) {
+          if (field.required) {
+            const val = payloadObj[field.name];
+            if (val === undefined || val === null || (typeof val === 'string' && !val.trim())) {
+              res.status(400).json({ error: `'${field.label}' maydonini to'ldirish majburiy.` });
+              return;
+            }
+          }
+        }
+      }
+
+      // Decrypt key strictly in RAM for this outbound call
+      const plainKey = decryptSecret({
+        ciphertext: selectedKey.encrypted_key,
+        iv: selectedKey.iv,
+        authTag: selectedKey.auth_tag,
+      });
+
+      const result = await dispatchToProjectNode({
+        baseUrl: urlCheck.normalized,
+        isSimulator: project.is_simulator,
+        path: endpointCheck.endpoint,
+        method: action.method,
+        apiKey: plainKey,
+        accessLevel: selectedKey.access_level,
+        body: action.method === 'GET' ? undefined : payloadObj,
+        localPort: getPort(),
+      });
+
+      await updateProjectStatus(projectId, result.ok ? 'online' : 'offline', result.latencyMs);
+
+      await writeAuditLog({
+        actorIp: clientIp,
+        action: result.ok ? 'DYNAMIC_ACTION_EXECUTED' : 'DYNAMIC_ACTION_ERROR',
+        targetProjectId: projectId,
+        severity: result.ok ? (action.scope === 'ADMIN_CONTROL' ? 'WARN' : 'INFO') : 'WARN',
+        status: result.ok ? 'SUCCESS' : 'ERROR',
+        metadata: {
+          actionId: action.id,
+          label: action.label,
+          type: action.type,
+          scope: action.scope,
+          method: action.method,
+          endpoint: endpointCheck.endpoint,
+          httpStatus: result.status,
+          latencyMs: result.latencyMs,
+        },
+      });
+
+      if (!result.ok) {
+        res.status(result.status >= 400 ? result.status : 502).json({
+          error: String(result.data?.error || 'Dinamik amal bajarilmadi.'),
+          latencyMs: result.latencyMs,
+        });
+        return;
+      }
+
+      res.json({
+        success: true,
+        latencyMs: result.latencyMs,
+        actionId: action.id,
+        scope: action.scope,
+        method: action.method,
+        endpoint: endpointCheck.endpoint,
+        result: result.data,
+      });
+    } catch (error) {
+      console.error('Dynamic execute error:', error);
+      res.status(500).json({ error: 'Dinamik amalni bajarishda ichki xatolik.' });
     }
   });
 

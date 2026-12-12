@@ -45,6 +45,7 @@ export interface ProjectRow {
   status: ProjectStatus;
   last_latency_ms: number | null;
   last_checked_at: string | null;
+  manifest_json: string | null;
   created_at: string;
 }
 
@@ -165,8 +166,10 @@ export async function ensureDatabaseInitialized(): Promise<void> {
             status TEXT NOT NULL DEFAULT 'online' CHECK (status IN ('online', 'offline', 'locked')),
             last_latency_ms INTEGER,
             last_checked_at TIMESTAMPTZ,
+            manifest_json TEXT,
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
+          ALTER TABLE projects ADD COLUMN IF NOT EXISTS manifest_json TEXT;
           CREATE TABLE IF NOT EXISTS project_keys (
             id SERIAL PRIMARY KEY,
             project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -242,6 +245,7 @@ export async function ensureDatabaseInitialized(): Promise<void> {
             status TEXT NOT NULL DEFAULT 'online' CHECK (status IN ('online', 'offline', 'locked')),
             last_latency_ms INTEGER,
             last_checked_at TEXT,
+            manifest_json TEXT,
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
           );
           CREATE TABLE IF NOT EXISTS project_keys (
@@ -284,6 +288,11 @@ export async function ensureDatabaseInitialized(): Promise<void> {
           INSERT OR IGNORE INTO system_security_state (id, kill_switch_active, whitelist_enforced)
           VALUES (1, 0, 0);
         `);
+
+        const cols = db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>;
+        if (!cols.some((c) => c.name === 'manifest_json')) {
+          db.exec('ALTER TABLE projects ADD COLUMN manifest_json TEXT;');
+        }
       }
 
       await seedDefaultSimulatorProjectsIfEmpty();
@@ -328,7 +337,9 @@ async function seedDefaultSimulatorProjectsIfEmpty(): Promise<void> {
     },
   ];
 
+  const { getSimulatorManifest } = await import('./manifest.ts');
   for (const sim of sims) {
+    const slug = sim.apiBaseUrl.startsWith('/sim/') ? sim.apiBaseUrl.slice(5) : undefined;
     const project = await createProjectRecordInternal({
       name: sim.name,
       type: sim.type,
@@ -336,6 +347,7 @@ async function seedDefaultSimulatorProjectsIfEmpty(): Promise<void> {
       isSimulator: true,
       readOnlyKey: sim.readKey,
       adminControlKey: sim.adminKey,
+      manifestJson: JSON.stringify(getSimulatorManifest(sim.type, slug)),
     });
     await writeAuditLogInternal({
       actorIp: '127.0.0.1',
@@ -377,6 +389,7 @@ function mapProjectRow(row: Record<string, unknown>): ProjectRow {
     status: row.status as ProjectStatus,
     last_latency_ms: row.last_latency_ms !== null && row.last_latency_ms !== undefined ? Number(row.last_latency_ms) : null,
     last_checked_at: row.last_checked_at ? String(row.last_checked_at) : null,
+    manifest_json: row.manifest_json ? String(row.manifest_json) : null,
     created_at: String(row.created_at),
   };
 }
@@ -636,22 +649,23 @@ async function createProjectRecordInternal(params: {
   isSimulator: boolean;
   readOnlyKey?: string;
   adminControlKey?: string;
+  manifestJson?: string | null;
 }): Promise<ProjectRow> {
   let project: ProjectRow;
   if (supabaseUrl) {
     const res = await getPg().query(
-      `INSERT INTO projects (name, type, api_base_url, is_simulator, status)
-       VALUES ($1, $2, $3, $4, 'online') RETURNING *`,
-      [params.name, params.type, params.apiBaseUrl, params.isSimulator]
+      `INSERT INTO projects (name, type, api_base_url, is_simulator, status, manifest_json)
+       VALUES ($1, $2, $3, $4, 'online', $5) RETURNING *`,
+      [params.name, params.type, params.apiBaseUrl, params.isSimulator, params.manifestJson ?? null]
     );
     project = mapProjectRow(res.rows[0]);
   } else {
     const info = getSqlite()
       .prepare(
-        `INSERT INTO projects (name, type, api_base_url, is_simulator, status)
-         VALUES (?, ?, ?, ?, 'online')`
+        `INSERT INTO projects (name, type, api_base_url, is_simulator, status, manifest_json)
+         VALUES (?, ?, ?, ?, 'online', ?)`
       )
-      .run(params.name, params.type, params.apiBaseUrl, params.isSimulator ? 1 : 0);
+      .run(params.name, params.type, params.apiBaseUrl, params.isSimulator ? 1 : 0, params.manifestJson ?? null);
     const row = getSqlite().prepare('SELECT * FROM projects WHERE id = ?').get(Number(info.lastInsertRowid)) as Record<string, unknown>;
     project = mapProjectRow(row);
   }
@@ -680,6 +694,7 @@ export async function createProjectRecord(params: {
   isSimulator: boolean;
   readOnlyKey?: string;
   adminControlKey?: string;
+  manifestJson?: string | null;
 }): Promise<ProjectRow> {
   await ensureDatabaseInitialized();
   return createProjectRecordInternal(params);
@@ -702,6 +717,15 @@ export async function updateProjectStatus(
   getSqlite()
     .prepare('UPDATE projects SET status = ?, last_latency_ms = ?, last_checked_at = ? WHERE id = ?')
     .run(status, latencyMs, checkedAt, projectId);
+}
+
+export async function updateProjectManifest(projectId: number, manifestJson: string | null): Promise<void> {
+  await ensureDatabaseInitialized();
+  if (supabaseUrl) {
+    await getPg().query('UPDATE projects SET manifest_json = $1 WHERE id = $2', [manifestJson, projectId]);
+    return;
+  }
+  getSqlite().prepare('UPDATE projects SET manifest_json = ? WHERE id = ?').run(manifestJson, projectId);
 }
 
 export async function deleteProjectRecord(projectId: number): Promise<void> {

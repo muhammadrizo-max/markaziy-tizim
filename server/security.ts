@@ -97,6 +97,32 @@ export function validateExternalUrl(rawUrl: string): { valid: boolean; reason?: 
   return { valid: true, normalized: parsed.toString().replace(/\/+$/, '') };
 }
 
+export function sanitizeManifestEndpoint(rawEndpoint: string): { valid: boolean; endpoint?: string; reason?: string } {
+  const trimmed = String(rawEndpoint || '').trim();
+  if (!trimmed) {
+    return { valid: false, reason: "Manifest endpoint bo'sh bo'lmasligi kerak." };
+  }
+  if (trimmed.length > 200) {
+    return { valid: false, reason: 'Manifest endpoint uzunligi 200 belgidan oshmasligi kerak.' };
+  }
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//')) {
+    return { valid: false, reason: "Endpoint bitta '/' bilan boshlanishi shart." };
+  }
+  if (
+    trimmed.includes('://') ||
+    trimmed.includes('..') ||
+    trimmed.includes('@') ||
+    trimmed.includes('\\') ||
+    /[\s\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return { valid: false, reason: 'Endpoint tarkibida taqiqlangan belgilar aniqlandi.' };
+  }
+  if (!/^\/[a-zA-Z0-9._~/?=&%-]*$/.test(trimmed)) {
+    return { valid: false, reason: "Endpoint formati noto'g'ri." };
+  }
+  return { valid: true, endpoint: trimmed };
+}
+
 export function isValidIpOrCidr(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return false;

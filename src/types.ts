@@ -4,6 +4,46 @@ export type KeyAccessLevel = 'READ_ONLY' | 'ADMIN_CONTROL';
 export type AuditSeverity = 'INFO' | 'WARN' | 'CRITICAL';
 export type AuditStatus = 'SUCCESS' | 'DENIED' | 'ERROR';
 
+export type ManifestActionType = 'button' | 'toggle' | 'form';
+export type ManifestHttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+export type ManifestFieldType = 'text' | 'textarea' | 'number' | 'select' | 'boolean';
+
+export interface ManifestFieldOption {
+  label: string;
+  value: string;
+}
+
+export interface ManifestField {
+  name: string;
+  label: string;
+  type: ManifestFieldType;
+  required?: boolean;
+  placeholder?: string;
+  defaultValue?: string | number | boolean;
+  min?: number;
+  max?: number;
+  options?: ManifestFieldOption[];
+}
+
+export interface ManifestAction {
+  id: string;
+  type: ManifestActionType;
+  label: string;
+  description?: string;
+  endpoint: string;
+  method: ManifestHttpMethod;
+  scope: KeyAccessLevel;
+  stateKey?: string;
+  confirmText?: string;
+  variant?: 'default' | 'primary' | 'danger';
+  fields?: ManifestField[];
+}
+
+export interface ProjectManifest {
+  version: string;
+  actions: ManifestAction[];
+}
+
 export interface SecurityState {
   killSwitchActive: boolean;
   activatedAt: string | null;
@@ -38,6 +78,7 @@ export interface ProjectItem {
   status: ProjectStatus;
   lastLatencyMs: number | null;
   lastCheckedAt: string | null;
+  manifest: ProjectManifest | null;
   createdAt: string;
   keys: {
     readOnly: ProjectKeyMeta;
@@ -71,8 +112,10 @@ export interface ProjectTelemetry {
   activeUsers: number;
   errorRatePct: number;
   uptimeSeconds: number;
+  manifest?: ProjectManifest;
   messagesSent: BroadcastEntry[];
   logs: TelemetryLogItem[];
+  [key: string]: unknown;
 }
 
 export interface IpWhitelistEntry {

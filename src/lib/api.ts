@@ -3,7 +3,9 @@ import type {
   AuthStatusResponse,
   IpWhitelistEntry,
   KeyAccessLevel,
+  ManifestHttpMethod,
   ProjectItem,
+  ProjectManifest,
   ProjectTelemetry,
   ProjectType,
 } from '../types';
@@ -118,6 +120,23 @@ export const api = {
 
   listProjects: () => requestJson<{ projects: ProjectItem[] }>('/api/projects'),
 
+  testManifest: (payload: {
+    isSimulator: boolean;
+    type: ProjectType;
+    apiBaseUrl?: string;
+    apiKey?: string;
+    customManifest?: string | ProjectManifest;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      latencyMs: number;
+      manifest: ProjectManifest;
+      telemetryPreview?: Record<string, unknown>;
+    }>('/api/projects/test-manifest', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   createProject: (payload: {
     name: string;
     type: ProjectType;
@@ -125,6 +144,7 @@ export const api = {
     apiBaseUrl: string;
     readOnlyKey?: string;
     adminControlKey?: string;
+    manifest?: string | ProjectManifest;
   }) => requestJson<{ project: ProjectItem }>('/api/projects', { method: 'POST', body: JSON.stringify(payload) }),
 
   updateProjectKey: (
@@ -145,7 +165,26 @@ export const api = {
       latencyMs: number;
       usedAccessLevel: KeyAccessLevel;
       telemetry: ProjectTelemetry;
+      manifest: ProjectManifest | null;
     }>(`/api/projects/${projectId}/telemetry`),
+
+  executeManifestAction: (
+    projectId: number,
+    actionId: string,
+    payload: Record<string, unknown> = {}
+  ) =>
+    requestJson<{
+      success: boolean;
+      latencyMs: number;
+      actionId: string;
+      scope: KeyAccessLevel;
+      method: ManifestHttpMethod;
+      endpoint: string;
+      result: Record<string, unknown>;
+    }>(`/api/projects/${projectId}/execute`, {
+      method: 'POST',
+      body: JSON.stringify({ actionId, payload }),
+    }),
 
   sendControlCommand: (
     projectId: number,

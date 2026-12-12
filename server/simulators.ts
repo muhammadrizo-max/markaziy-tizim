@@ -1,5 +1,6 @@
 import express, { type Request, type Response } from 'express';
 import crypto from 'node:crypto';
+import { getSimulatorManifest, type ManifestHttpMethod, type ProjectManifest } from './manifest.ts';
 
 export interface SimLogEntry {
   id: string;
@@ -30,6 +31,7 @@ export interface SimulatorNodeState {
   keysRevoked: boolean;
   readOnlyKey: string;
   adminControlKey: string | null;
+  manifest: ProjectManifest;
   messagesSent: SimBroadcastEntry[];
   logs: SimLogEntry[];
 }
@@ -55,6 +57,7 @@ function initDefaultSimNodes(): void {
     keysRevoked: false,
     readOnlyKey: 'vc_ro_support_bot_7a91c4e8f2',
     adminControlKey: 'vc_adm_support_bot_9e44b1d0c3',
+    manifest: getSimulatorManifest('telegram_bot', 'support-bot'),
     messagesSent: [
       {
         id: 'msg-1',
@@ -85,6 +88,7 @@ function initDefaultSimNodes(): void {
     keysRevoked: false,
     readOnlyKey: 'vc_ro_orders_bot_3f82a19d41',
     adminControlKey: null,
+    manifest: getSimulatorManifest('telegram_bot', 'orders-bot'),
     messagesSent: [],
     logs: [
       { id: 'lo-1', timestamp: new Date(now - 1000 * 60 * 18).toISOString(), level: 'INFO', message: 'Order #VC-9041 payment webhook confirmed' },
@@ -107,6 +111,7 @@ function initDefaultSimNodes(): void {
     keysRevoked: false,
     readOnlyKey: 'vc_ro_corp_web_5c20e7b188',
     adminControlKey: 'vc_adm_corp_web_8d11f4a620',
+    manifest: getSimulatorManifest('website', 'corporate-web'),
     messagesSent: [],
     logs: [
       { id: 'lw-1', timestamp: new Date(now - 1000 * 60 * 24).toISOString(), level: 'INFO', message: 'Edge cache purge completed across 4 PoPs' },
@@ -123,6 +128,7 @@ export function registerCustomSimulatorNode(params: {
   kind: 'telegram_bot' | 'web_app' | 'website';
   readOnlyKey?: string;
   adminControlKey?: string;
+  manifest?: ProjectManifest;
 }): void {
   simNodes.set(params.slug, {
     slug: params.slug,
@@ -139,6 +145,7 @@ export function registerCustomSimulatorNode(params: {
     keysRevoked: false,
     readOnlyKey: params.readOnlyKey || `vc_ro_${params.slug}`,
     adminControlKey: params.adminControlKey || null,
+    manifest: params.manifest || getSimulatorManifest(params.kind, params.slug),
     messagesSent: [],
     logs: [
       {
@@ -225,8 +232,46 @@ export function createSimulatorRouter() {
       activeUsers: node.running ? node.activeUsers : 0,
       errorRatePct: node.errorRatePct,
       uptimeSeconds: Math.floor((Date.now() - node.bootTimeMs) / 1000),
+      manifest: node.manifest,
       messagesSent: node.messagesSent.slice(0, 10),
       logs: node.logs.slice(0, 20),
+    });
+  });
+
+  router.get('/:slug/manifest', (req: Request, res: Response) => {
+    const node = simNodes.get(String(req.params.slug));
+    if (!node) {
+      res.status(404).json({ error: 'Simulyator tuguni topilmadi.' });
+      return;
+    }
+    const auth = authorizeSimRequest(node, req.header('x-api-key'), 'READ_ONLY');
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    res.json(node.manifest);
+  });
+
+  router.get('/:slug/analytics/summary', (req: Request, res: Response) => {
+    const node = simNodes.get(String(req.params.slug));
+    if (!node) {
+      res.status(404).json({ error: 'Simulyator tuguni topilmadi.' });
+      return;
+    }
+    const auth = authorizeSimRequest(node, req.header('x-api-key'), 'READ_ONLY');
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    res.json({
+      success: true,
+      node: node.displayName,
+      window: '24h',
+      requestsToday: node.requestsToday,
+      activeUsers: node.running ? node.activeUsers : 0,
+      avgLatencyMs: node.kind === 'website' ? 24 : 39,
+      errorRatePct: node.errorRatePct,
+      transportMode: node.transportMode,
     });
   });
 
@@ -335,13 +380,55 @@ export function createSimulatorRouter() {
     });
   });
 
+  router.post('/:slug/control/restart-webhook', (req: Request, res: Response) => {
+    const node = simNodes.get(String(req.params.slug));
+    if (!node) {
+      res.status(404).json({ error: 'Simulyator tuguni topilmadi.' });
+      return;
+    }
+    const auth = authorizeSimRequest(node, req.header('x-api-key'), 'ADMIN_CONTROL');
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    node.logs.unshift({
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      level: 'INFO',
+      message: 'Telegram webhook TLS sessiyasi qayta ulandi (drop_pending_updates=false).',
+    });
+    node.logs = node.logs.slice(0, 30);
+    res.json({ success: true, message: 'Webhook sessiyasi muvaffaqiyatli yangilandi.' });
+  });
+
+  router.post('/:slug/control/clear-cache', (req: Request, res: Response) => {
+    const node = simNodes.get(String(req.params.slug));
+    if (!node) {
+      res.status(404).json({ error: 'Simulyator tuguni topilmadi.' });
+      return;
+    }
+    const auth = authorizeSimRequest(node, req.header('x-api-key'), 'ADMIN_CONTROL');
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    node.logs.unshift({
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      level: 'INFO',
+      message: 'Edge va ilova keshlari barcha PoP nuqtalarida tozalandi.',
+    });
+    node.logs = node.logs.slice(0, 30);
+    res.json({ success: true, purgedPops: 4, message: 'Edge kesh tozalandi.' });
+  });
+
   return router;
 }
 
 function invokeSimulatorInProcess(params: {
   slug: string;
   path: string;
-  method: 'GET' | 'POST' | 'PATCH';
+  method: ManifestHttpMethod;
   apiKey: string;
   body?: unknown;
 }): { ok: boolean; status: number; data: Record<string, unknown> } {
@@ -350,9 +437,10 @@ function invokeSimulatorInProcess(params: {
     return { ok: false, status: 404, data: { error: 'Simulyator tuguni topilmadi.' } };
   }
 
+  const cleanPath = params.path.split('?')[0];
   const bodyObj = (params.body && typeof params.body === 'object' ? params.body : {}) as Record<string, unknown>;
 
-  if (params.method === 'GET' && params.path === '/status') {
+  if (params.method === 'GET' && cleanPath === '/status') {
     const auth = authorizeSimRequest(node, params.apiKey, 'READ_ONLY');
     if (!auth.ok) return { ok: false, status: auth.status, data: { error: auth.error } };
     node.requestsToday += 1;
@@ -371,8 +459,34 @@ function invokeSimulatorInProcess(params: {
         activeUsers: node.running ? node.activeUsers : 0,
         errorRatePct: node.errorRatePct,
         uptimeSeconds: Math.floor((Date.now() - node.bootTimeMs) / 1000),
+        manifest: node.manifest,
         messagesSent: node.messagesSent.slice(0, 10),
         logs: node.logs.slice(0, 20),
+      },
+    };
+  }
+
+  if (params.method === 'GET' && cleanPath === '/manifest') {
+    const auth = authorizeSimRequest(node, params.apiKey, 'READ_ONLY');
+    if (!auth.ok) return { ok: false, status: auth.status, data: { error: auth.error } };
+    return { ok: true, status: 200, data: node.manifest as unknown as Record<string, unknown> };
+  }
+
+  if (params.method === 'GET' && cleanPath === '/analytics/summary') {
+    const auth = authorizeSimRequest(node, params.apiKey, 'READ_ONLY');
+    if (!auth.ok) return { ok: false, status: auth.status, data: { error: auth.error } };
+    return {
+      ok: true,
+      status: 200,
+      data: {
+        success: true,
+        node: node.displayName,
+        window: '24h',
+        requestsToday: node.requestsToday,
+        activeUsers: node.running ? node.activeUsers : 0,
+        avgLatencyMs: node.kind === 'website' ? 24 : 39,
+        errorRatePct: node.errorRatePct,
+        transportMode: node.transportMode,
       },
     };
   }
@@ -457,6 +571,32 @@ function invokeSimulatorInProcess(params: {
     };
   }
 
+  if (params.method === 'POST' && cleanPath === '/control/restart-webhook') {
+    const auth = authorizeSimRequest(node, params.apiKey, 'ADMIN_CONTROL');
+    if (!auth.ok) return { ok: false, status: auth.status, data: { error: auth.error } };
+    node.logs.unshift({
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      level: 'INFO',
+      message: 'Telegram webhook TLS sessiyasi qayta ulandi (drop_pending_updates=false).',
+    });
+    node.logs = node.logs.slice(0, 30);
+    return { ok: true, status: 200, data: { success: true, message: 'Webhook sessiyasi muvaffaqiyatli yangilandi.' } };
+  }
+
+  if (params.method === 'POST' && cleanPath === '/control/clear-cache') {
+    const auth = authorizeSimRequest(node, params.apiKey, 'ADMIN_CONTROL');
+    if (!auth.ok) return { ok: false, status: auth.status, data: { error: auth.error } };
+    node.logs.unshift({
+      id: crypto.randomUUID(),
+      timestamp: new Date().toISOString(),
+      level: 'INFO',
+      message: 'Edge va ilova keshlari barcha PoP nuqtalarida tozalandi.',
+    });
+    node.logs = node.logs.slice(0, 30);
+    return { ok: true, status: 200, data: { success: true, purgedPops: 4, message: 'Edge kesh tozalandi.' } };
+  }
+
   return { ok: false, status: 404, data: { error: 'Simulyator marshruti topilmadi.' } };
 }
 
@@ -464,7 +604,7 @@ export async function dispatchToProjectNode(params: {
   baseUrl: string;
   isSimulator: boolean;
   path: string;
-  method: 'GET' | 'POST' | 'PATCH';
+  method: ManifestHttpMethod;
   apiKey: string;
   accessLevel: 'READ_ONLY' | 'ADMIN_CONTROL';
   body?: unknown;
@@ -488,14 +628,15 @@ export async function dispatchToProjectNode(params: {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 6000);
   try {
+    const hasBody = params.method !== 'GET' && params.body !== undefined;
     const response = await fetch(targetUrl, {
       method: params.method,
       headers: {
-        'Content-Type': 'application/json',
+        ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
         'X-API-Key': params.apiKey,
         'X-VisionCore-Access-Level': params.accessLevel,
       },
-      body: params.body !== undefined ? JSON.stringify(params.body) : undefined,
+      body: hasBody ? JSON.stringify(params.body) : undefined,
       signal: controller.signal,
     });
     const latencyMs = Math.max(1, Date.now() - started);
