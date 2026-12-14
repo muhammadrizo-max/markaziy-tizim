@@ -11,9 +11,12 @@ import {
   ChevronDown,
   ChevronUp,
   X,
+  Loader2,
+  XCircle,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import type {
+  BackgroundJobInfo,
   KeyAccessLevel,
   ManifestAction,
   ManifestField,
@@ -79,6 +82,103 @@ function buildInitialFormValues(
   return result;
 }
 
+const STANDARD_TELEMETRY_KEYS = new Set([
+  'slug',
+  'displayName',
+  'kind',
+  'running',
+  'maintenanceMode',
+  'rateLimitPerMin',
+  'transportMode',
+  'requestsToday',
+  'activeUsers',
+  'errorRatePct',
+  'uptimeSeconds',
+  'manifest',
+  'messagesSent',
+  'logs',
+  'activeJobs',
+  'ok',
+  'success',
+  'message',
+  'error',
+  'data',
+]);
+
+const EXTRA_METRIC_LABELS: Record<string, string> = {
+  usersTotal: 'Jami foydalanuvchilar',
+  usersBanned: 'Bloklangan foydalanuvchilar',
+  moviesTotal: 'Jami filmlar',
+  seriesTotal: 'Jami seriallar',
+  episodesTotal: 'Jami qismlar',
+  channelsActive: 'Faol kanallar',
+  dbBackend: "Ma'lumotlar bazasi",
+  ordersToday: 'Bugungi buyurtmalar',
+  queueSize: 'Navbat hajmi',
+  cacheHitRate: 'Kesh unumdorligi',
+  version: 'Tugun versiyasi',
+};
+
+function humanizeMetricKey(key: string): string {
+  if (EXTRA_METRIC_LABELS[key]) return EXTRA_METRIC_LABELS[key];
+  const spaced = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[_-]+/g, ' ')
+    .trim();
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : key;
+}
+
+function extractExtraMetrics(telemetry: ProjectTelemetry | null): Array<{
+  key: string;
+  label: string;
+  value: string;
+}> {
+  if (!telemetry) return [];
+  const items: Array<{ key: string; label: string; value: string }> = [];
+  for (const [key, raw] of Object.entries(telemetry)) {
+    if (STANDARD_TELEMETRY_KEYS.has(key)) continue;
+    if (raw === null || raw === undefined) continue;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      items.push({ key, label: humanizeMetricKey(key), value: raw.toLocaleString('uz-UZ') });
+    } else if (typeof raw === 'boolean') {
+      items.push({ key, label: humanizeMetricKey(key), value: raw ? 'Faol' : "O'chiq" });
+    } else if (typeof raw === 'string' && raw.trim().length > 0 && raw.length <= 64) {
+      items.push({ key, label: humanizeMetricKey(key), value: raw });
+    }
+  }
+  return items;
+}
+
+function readTelemetryPath(telemetry: ProjectTelemetry | null, pathKey: string): unknown {
+  if (!telemetry || !pathKey) return undefined;
+  if (pathKey in telemetry) return telemetry[pathKey];
+  if (!pathKey.includes('.')) return undefined;
+  let cursor: unknown = telemetry;
+  for (const segment of pathKey.split('.')) {
+    if (!cursor || typeof cursor !== 'object') return undefined;
+    cursor = (cursor as Record<string, unknown>)[segment];
+  }
+  return cursor;
+}
+
+function resolveToggleValue(action: ManifestAction, telemetry: ProjectTelemetry | null): boolean {
+  if (action.stateKey) {
+    const val = readTelemetryPath(telemetry, action.stateKey);
+    if (typeof val === 'boolean') return val;
+    if (typeof val === 'number') return val !== 0;
+    if (typeof val === 'string') return val === 'true' || val === '1';
+  }
+  if (typeof action.currentValue === 'boolean') {
+    return action.currentValue;
+  }
+  return Boolean(telemetry?.running);
+}
+
+interface TrackedJob extends BackgroundJobInfo {
+  actionLabel?: string;
+  dismissed?: boolean;
+}
+
 export function ProjectWorkspace({
   project,
   killSwitchActive,
@@ -106,6 +206,7 @@ export function ProjectWorkspace({
     data: Record<string, unknown>;
   } | null>(null);
   const [showManifestJson, setShowManifestJson] = useState(false);
+  const [trackedJobs, setTrackedJobs] = useState<Record<string, TrackedJob>>({});
 
   // Key rotation state
   const [editingKeyTier, setEditingKeyTier] = useState<KeyAccessLevel | null>(null);
@@ -120,6 +221,23 @@ export function ProjectWorkspace({
   const hasActiveAdminKey =
     project.keys.adminControl.exists && project.keys.adminControl.isActive && !killSwitchActive;
 
+  const mergeActiveJobsFromTelemetry = (activeJobs?: BackgroundJobInfo[]) => {
+    if (!Array.isArray(activeJobs) || activeJobs.length === 0) return;
+    setTrackedJobs((prev) => {
+      const next = { ...prev };
+      for (const job of activeJobs) {
+        if (!job?.job_id) continue;
+        const existing = next[job.job_id];
+        next[job.job_id] = {
+          ...(existing || {}),
+          ...job,
+          dismissed: existing?.dismissed,
+        };
+      }
+      return next;
+    });
+  };
+
   const loadTelemetry = async () => {
     setLoadingTelemetry(true);
     setTelemetryError(null);
@@ -129,6 +247,7 @@ export function ProjectWorkspace({
       setTelemetry(res.telemetry);
       setManifest(resolvedManifest);
       setLatencyMs(res.latencyMs);
+      mergeActiveJobsFromTelemetry(res.telemetry?.activeJobs);
       setFormValues((prev) => {
         const fresh = buildInitialFormValues(resolvedManifest, res.telemetry);
         const merged: Record<string, Record<string, unknown>> = {};
@@ -160,6 +279,7 @@ export function ProjectWorkspace({
     setFormValues(buildInitialFormValues(project.manifest, null));
     setActionFeedback(null);
     setLastActionResult(null);
+    setTrackedJobs({});
     setConfirmActionId(null);
     setEditingKeyTier(null);
     setConfirmDelete(false);
@@ -167,6 +287,78 @@ export function ProjectWorkspace({
     void loadTelemetry();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project.id, killSwitchActive]);
+
+  const runningJobIds = Object.values(trackedJobs)
+    .filter((j) => !j.dismissed && (j.status === 'running' || j.status === 'pending' || j.status === 'queued'))
+    .map((j) => j.job_id)
+    .join(',');
+
+  useEffect(() => {
+    if (!runningJobIds || killSwitchActive) return;
+    let cancelled = false;
+
+    const pollRunningJobs = async () => {
+      const ids = runningJobIds.split(',').filter(Boolean);
+      let anyFinished = false;
+
+      for (const jobId of ids) {
+        if (cancelled) return;
+        try {
+          const res = await api.getProjectJobStatus(project.id, jobId);
+          if (cancelled) return;
+          const updatedJob = res.job;
+          setTrackedJobs((prev) => ({
+            ...prev,
+            [jobId]: {
+              ...(prev[jobId] || {}),
+              ...updatedJob,
+              job_id: jobId,
+            },
+          }));
+          if (updatedJob.status !== 'running' && updatedJob.status !== 'pending' && updatedJob.status !== 'queued') {
+            anyFinished = true;
+          }
+        } catch {
+          // Fallback: refresh /status activeJobs if dedicated /jobs/{job_id} endpoint isn't implemented on node
+          try {
+            const telRes = await api.getProjectTelemetry(project.id);
+            if (cancelled) return;
+            setTelemetry(telRes.telemetry);
+            setLatencyMs(telRes.latencyMs);
+            const matched = telRes.telemetry?.activeJobs?.find((j) => j.job_id === jobId);
+            if (matched) {
+              setTrackedJobs((prev) => ({
+                ...prev,
+                [jobId]: {
+                  ...(prev[jobId] || {}),
+                  ...matched,
+                },
+              }));
+              if (matched.status !== 'running' && matched.status !== 'pending' && matched.status !== 'queued') {
+                anyFinished = true;
+              }
+            }
+          } catch {
+            // keep waiting until next cycle or user dismisses
+          }
+        }
+      }
+
+      if (anyFinished && !cancelled) {
+        await loadTelemetry();
+      }
+    };
+
+    const timer = window.setInterval(() => {
+      void pollRunningJobs();
+    }, 1800);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runningJobIds, project.id, killSwitchActive]);
 
   const executeAction = async (action: ManifestAction, payload: Record<string, unknown> = {}) => {
     setBusyActionId(action.id);
@@ -181,6 +373,35 @@ export function ProjectWorkspace({
         latencyMs: res.latencyMs,
         data: res.result,
       });
+
+      const nestedData =
+        res.result?.data && typeof res.result.data === 'object'
+          ? (res.result.data as Record<string, unknown>)
+          : null;
+      const returnedJobId =
+        typeof nestedData?.job_id === 'string'
+          ? nestedData.job_id
+          : typeof res.result?.job_id === 'string'
+          ? String(res.result.job_id)
+          : null;
+
+      if (returnedJobId) {
+        const jobStatus = String(nestedData?.status || res.result?.status || 'running');
+        setTrackedJobs((prev) => ({
+          ...prev,
+          [returnedJobId]: {
+            job_id: returnedJobId,
+            status: jobStatus,
+            action: action.id,
+            actionLabel: action.label,
+            message: typeof res.result?.message === 'string' ? res.result.message : undefined,
+            progress: typeof nestedData?.progress === 'number' ? nestedData.progress : undefined,
+            result: nestedData?.result ?? res.result?.result,
+            startedAt: new Date().toISOString(),
+          },
+        }));
+      }
+
       const resultMsg =
         typeof res.result?.message === 'string'
           ? res.result.message
@@ -317,8 +538,7 @@ export function ProjectWorkspace({
     const isBusy = busyActionId === action.id;
 
     if (action.type === 'toggle') {
-      const keyName = action.stateKey || 'running';
-      const currentValue = Boolean(telemetry?.[keyName]);
+      const currentValue = resolveToggleValue(action, telemetry);
       return (
         <div
           key={action.id}
@@ -337,7 +557,7 @@ export function ProjectWorkspace({
             <div className="text-xs text-slate-400">
               Holat:{' '}
               <span className={currentValue ? 'text-emerald-400 font-medium' : 'text-red-400 font-medium'}>
-                {currentValue ? 'Faol (ON)' : "To'xtatilgan (OFF)"}
+                {currentValue ? 'Faol (ON)' : "O'chirilgan (OFF)"}
               </span>
             </div>
           </div>
@@ -347,7 +567,7 @@ export function ProjectWorkspace({
             role="switch"
             aria-checked={currentValue}
             disabled={!allowed || isBusy || Boolean(busyActionId)}
-            onClick={() => void executeAction(action, { [keyName]: !currentValue })}
+            onClick={() => void executeAction(action, { value: !currentValue })}
             className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
               currentValue
                 ? 'bg-emerald-600/80 border-emerald-500'
@@ -690,6 +910,104 @@ export function ProjectWorkspace({
         </div>
       )}
 
+      {Object.values(trackedJobs).some((j) => !j.dismissed) && (
+        <div className="space-y-3">
+          <div className="text-xs font-medium text-slate-400">Fon vazifalari (Background Jobs)</div>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            {Object.values(trackedJobs)
+              .filter((j) => !j.dismissed)
+              .map((job) => {
+                const isRunning =
+                  job.status === 'running' || job.status === 'pending' || job.status === 'queued';
+                const isFailed = job.status === 'failed' || job.status === 'error';
+                const borderColor = isRunning
+                  ? 'border-blue-500/40'
+                  : isFailed
+                  ? 'border-red-900/60'
+                  : 'border-emerald-900/50';
+                return (
+                  <div
+                    key={job.job_id}
+                    className={`bg-[#131B29] border ${borderColor} rounded-lg p-4 space-y-2.5`}
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {isRunning ? (
+                          <Loader2 className="w-4 h-4 text-blue-400 animate-spin shrink-0" />
+                        ) : isFailed ? (
+                          <XCircle className="w-4 h-4 text-red-400 shrink-0" />
+                        ) : (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-slate-100 truncate">
+                            {job.actionLabel || job.action || 'Fon vazifasi'}
+                          </div>
+                          <div className="text-[11px] font-mono-tabular text-slate-400 truncate">
+                            {job.job_id} ·{' '}
+                            <span
+                              className={
+                                isRunning
+                                  ? 'text-blue-400'
+                                  : isFailed
+                                  ? 'text-red-400'
+                                  : 'text-emerald-400'
+                              }
+                            >
+                              {isRunning
+                                ? 'Bajarilmoqda'
+                                : isFailed
+                                ? 'Xatolik (failed)'
+                                : 'Tugallandi (completed)'}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setTrackedJobs((prev) => ({
+                            ...prev,
+                            [job.job_id]: { ...prev[job.job_id], dismissed: true },
+                          }))
+                        }
+                        className="p-1 text-slate-500 hover:text-slate-200"
+                        aria-label="Vazifani yopish"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {typeof job.progress === 'number' && isRunning && (
+                      <div className="w-full h-1.5 bg-[#0B0F17] rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-blue-500 transition-all"
+                          style={{ width: `${Math.max(5, Math.min(100, job.progress))}%` }}
+                        />
+                      </div>
+                    )}
+
+                    {(job.message || job.error) && (
+                      <div className={`text-xs ${isFailed ? 'text-red-300' : 'text-slate-300'}`}>
+                        {job.error || job.message}
+                      </div>
+                    )}
+
+                    {job.result !== undefined && job.result !== null && !isRunning && (
+                      <pre className="p-2.5 rounded bg-[#0B0F17] border border-[#1E293B] text-[11px] font-mono-tabular text-slate-300 overflow-x-auto max-h-28 overflow-y-auto">
+                        {typeof job.result === 'string'
+                          ? job.result
+                          : JSON.stringify(job.result, null, 2)}
+                      </pre>
+                    )}
+                  </div>
+                );
+              })}
+          </div>
+        </div>
+      )}
+
       {lastActionResult && (
         <div className="bg-[#131B29] border border-blue-500/35 rounded-lg overflow-hidden">
           <div className="px-4 py-2.5 border-b border-[#1E293B] flex items-center justify-between gap-4 text-xs">
@@ -768,6 +1086,28 @@ export function ProjectWorkspace({
                 </div>
               </div>
             </div>
+
+            {(() => {
+              const extraMetrics = extractExtraMetrics(telemetry);
+              if (extraMetrics.length === 0) return null;
+              return (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+                  {extraMetrics.map((metric) => (
+                    <div
+                      key={metric.key}
+                      className="bg-[#131B29] border border-[#1E293B] rounded-lg p-4 space-y-1.5"
+                    >
+                      <div className="text-xs text-slate-400 truncate" title={metric.key}>
+                        {metric.label}
+                      </div>
+                      <div className="text-lg font-semibold text-slate-100 font-mono-tabular truncate">
+                        {metric.value}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
 
             {readOnlyActions.length > 0 && (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

@@ -34,6 +34,7 @@ export interface ManifestAction {
   method: ManifestHttpMethod;
   scope: KeyAccessLevel;
   stateKey?: string;
+  currentValue?: boolean;
   confirmText?: string;
   variant?: 'default' | 'primary' | 'danger';
   fields?: ManifestField[];
@@ -100,6 +101,18 @@ export interface BroadcastEntry {
   sentAt: string;
 }
 
+export interface BackgroundJobInfo {
+  job_id: string;
+  status: 'running' | 'completed' | 'failed' | string;
+  action?: string;
+  message?: string;
+  progress?: number;
+  result?: unknown;
+  error?: string;
+  startedAt?: string;
+  finishedAt?: string;
+}
+
 export interface ProjectTelemetry {
   slug?: string;
   displayName?: string;
@@ -113,6 +126,7 @@ export interface ProjectTelemetry {
   errorRatePct: number;
   uptimeSeconds: number;
   manifest?: ProjectManifest;
+  activeJobs?: BackgroundJobInfo[];
   messagesSent: BroadcastEntry[];
   logs: TelemetryLogItem[];
   [key: string]: unknown;

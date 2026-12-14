@@ -66,32 +66,41 @@ export function validateExternalUrl(rawUrl: string): { valid: boolean; reason?: 
     return { valid: false, reason: 'Faqat HTTP yoki HTTPS protokollariga ruxsat berilgan.' };
   }
   const hostname = parsed.hostname.toLowerCase();
+  const allowLocalNodes = process.env.ALLOW_LOCAL_NODES === 'true';
+
+  if (hostname === '169.254.169.254' || hostname === 'metadata.google.internal') {
+    return { valid: false, reason: 'Bulut metadata tarmoq manzillariga ulanish taqiqlangan.' };
+  }
+
   if (
-    hostname === 'localhost' ||
-    hostname === '127.0.0.1' ||
-    hostname === '::1' ||
-    hostname === '0.0.0.0' ||
-    hostname === '169.254.169.254' ||
-    hostname.endsWith('.local') ||
-    hostname.endsWith('.internal')
+    !allowLocalNodes &&
+    (hostname === 'localhost' ||
+      hostname === '127.0.0.1' ||
+      hostname === '::1' ||
+      hostname === '0.0.0.0' ||
+      hostname.endsWith('.local') ||
+      hostname.endsWith('.internal'))
   ) {
     return { valid: false, reason: 'Ichki yoki metadata tarmoq manzillariga ulanish taqiqlangan.' };
   }
   if (net.isIPv4(hostname)) {
     const parts = hostname.split('.').map(Number);
     const [a, b] = parts;
+    if (a === 169 && b === 254) {
+      return { valid: false, reason: 'Metadata IP diapazoniga SSRF himoyasi tufayli ruxsat berilmaydi.' };
+    }
     if (
-      a === 10 ||
-      a === 127 ||
-      a === 0 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168)
+      !allowLocalNodes &&
+      (a === 10 ||
+        a === 127 ||
+        a === 0 ||
+        (a === 172 && b >= 16 && b <= 31) ||
+        (a === 192 && b === 168))
     ) {
       return { valid: false, reason: 'Xususiy IP diapazonlariga SSRF himoyasi tufayli ruxsat berilmaydi.' };
     }
   }
-  if (hostname.includes(':') && (hostname.startsWith('fc') || hostname.startsWith('fd') || hostname.startsWith('fe80'))) {
+  if (!allowLocalNodes && hostname.includes(':') && (hostname.startsWith('fc') || hostname.startsWith('fd') || hostname.startsWith('fe80'))) {
     return { valid: false, reason: 'Xususiy IPv6 manzillar taqiqlangan.' };
   }
   return { valid: true, normalized: parsed.toString().replace(/\/+$/, '') };

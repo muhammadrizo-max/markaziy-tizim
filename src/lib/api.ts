@@ -1,6 +1,7 @@
 import type {
   AuditLogItem,
   AuthStatusResponse,
+  BackgroundJobInfo,
   IpWhitelistEntry,
   KeyAccessLevel,
   ManifestHttpMethod,
@@ -167,6 +168,13 @@ export const api = {
       telemetry: ProjectTelemetry;
       manifest: ProjectManifest | null;
     }>(`/api/projects/${projectId}/telemetry`),
+
+  getProjectJobStatus: (projectId: number, jobId: string) =>
+    requestJson<{
+      ok: boolean;
+      latencyMs: number;
+      job: BackgroundJobInfo;
+    }>(`/api/projects/${projectId}/jobs/${encodeURIComponent(jobId)}`),
 
   executeManifestAction: (
     projectId: number,

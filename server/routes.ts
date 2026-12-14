@@ -1102,6 +1102,104 @@ export function createApiRouter(getPort: () => number) {
     }
   });
 
+  // 12.2. Proxy Background Job Status (GET /jobs/:jobId)
+  router.get('/projects/:id/jobs/:jobId', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = req.clientIp || normalizeClientIp(req);
+    try {
+      const securityState = await getSecurityState();
+      const projectId = Number(req.params.id);
+      const project = await getProjectById(projectId);
+      if (!project) {
+        res.status(404).json({ error: 'Loyiha topilmadi.' });
+        return;
+      }
+
+      if (securityState.kill_switch_active) {
+        res.status(503).json({
+          error: 'Favqulodda Kill Switch faol: barcha tashqi API aloqalari uzilgan.',
+          locked: true,
+        });
+        return;
+      }
+
+      const jobId = String(req.params.jobId || '').trim();
+      if (!/^[a-zA-Z0-9._-]{1,100}$/.test(jobId)) {
+        res.status(400).json({ error: "Noto'g'ri vazifa identifikatori (job_id)." });
+        return;
+      }
+
+      const urlCheck = validateExternalUrl(project.api_base_url);
+      if (!urlCheck.valid || !urlCheck.normalized) {
+        res.status(400).json({ error: urlCheck.reason || "Loyiha API manzili xavfsizlik tekshiruvidan o'tmadi." });
+        return;
+      }
+
+      const keys = await getProjectKeys(projectId);
+      const activeReadKey =
+        keys.find((k) => k.access_level === 'READ_ONLY' && k.is_active) ||
+        keys.find((k) => k.access_level === 'ADMIN_CONTROL' && k.is_active);
+
+      if (!activeReadKey) {
+        res.status(403).json({ error: "Ushbu loyiha uchun faol READ_ONLY API kalit topilmadi." });
+        return;
+      }
+
+      const plainKey = decryptSecret({
+        ciphertext: activeReadKey.encrypted_key,
+        iv: activeReadKey.iv,
+        authTag: activeReadKey.auth_tag,
+      });
+
+      const result = await dispatchToProjectNode({
+        baseUrl: urlCheck.normalized,
+        isSimulator: project.is_simulator,
+        path: `/jobs/${encodeURIComponent(jobId)}`,
+        method: 'GET',
+        apiKey: plainKey,
+        accessLevel: activeReadKey.access_level,
+        localPort: getPort(),
+      });
+
+      if (!result.ok) {
+        if (result.status === 404) {
+          res.status(404).json({ error: String(result.data?.error || 'Vazifa topilmadi.') });
+          return;
+        }
+        await writeAuditLog({
+          actorIp: clientIp,
+          action: 'JOB_POLL_FAILED',
+          targetProjectId: projectId,
+          severity: 'WARN',
+          status: 'ERROR',
+          metadata: { jobId, status: result.status },
+        });
+        res.status(502).json({
+          error: String(result.data?.error || 'Vazifa holatini olishda xatolik.'),
+          latencyMs: result.latencyMs,
+        });
+        return;
+      }
+
+      const payloadData =
+        result.data && typeof result.data.data === 'object' && result.data.data !== null
+          ? (result.data.data as Record<string, unknown>)
+          : result.data;
+
+      res.json({
+        ok: true,
+        latencyMs: result.latencyMs,
+        job: {
+          job_id: String(payloadData.job_id || jobId),
+          status: String(payloadData.status || 'running'),
+          ...payloadData,
+        },
+      });
+    } catch (error) {
+      console.error('Job status proxy error:', error);
+      res.status(500).json({ error: 'Vazifa holatini tekshirishda ichki xatolik.' });
+    }
+  });
+
   // 12.5. Execute Dynamic Manifest Action (Enforces Scope, Endpoint Sanitization & SSRF Check)
   router.post('/projects/:id/execute', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
     const clientIp = req.clientIp || normalizeClientIp(req);

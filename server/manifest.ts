@@ -31,6 +31,7 @@ export interface ManifestAction {
   method: ManifestHttpMethod;
   scope: ManifestScope;
   stateKey?: string;
+  currentValue?: boolean;
   confirmText?: string;
   variant?: 'default' | 'primary' | 'danger';
   fields?: ManifestField[];
@@ -176,6 +177,9 @@ export function normalizeManifest(raw: unknown): {
     }
     if (typeof a.stateKey === 'string' && /^[a-zA-Z0-9_.-]{1,60}$/.test(a.stateKey.trim())) {
       action.stateKey = a.stateKey.trim();
+    }
+    if (typeof a.currentValue === 'boolean') {
+      action.currentValue = a.currentValue;
     }
     if (typeof a.confirmText === 'string' && a.confirmText.trim()) {
       action.confirmText = a.confirmText.trim().slice(0, 180);
