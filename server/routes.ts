@@ -2,7 +2,6 @@ import express, { type Response } from 'express';
 import { generateSecret, generateURI, verify as verifyTotp } from 'otplib';
 import QRCode from 'qrcode';
 import { jwtVerify, SignJWT } from 'jose';
-import crypto from 'node:crypto';
 import {
   decryptSecret,
   getSetupTokenSecret,
@@ -42,6 +41,7 @@ import {
   triggerKillSwitchInDb,
   updateAdminAuthFailures,
   updateProjectManifest,
+  updateProjectRecord,
   updateProjectStatus,
   upsertProjectKey,
   writeAuditLog,
@@ -60,24 +60,16 @@ import {
   type AuthenticatedRequest,
 } from './security.ts';
 import {
-  getSimulatorManifest,
   normalizeManifest,
   parseStoredManifest,
   type ProjectManifest,
 } from './manifest.ts';
-import {
-  dispatchToProjectNode,
-  registerCustomSimulatorNode,
-  setAllSimulatorsRevoked,
-  syncSimulatorKey,
-} from './simulators.ts';
+import { dispatchToProjectNode } from './proxy.ts';
 
 async function probeNodeStatusAndManifest(params: {
   baseUrl: string;
-  isSimulator: boolean;
   apiKey: string;
   accessLevel: 'READ_ONLY' | 'ADMIN_CONTROL';
-  localPort: number;
 }): Promise<{
   ok: boolean;
   status: number;
@@ -89,12 +81,10 @@ async function probeNodeStatusAndManifest(params: {
 }> {
   const statusRes = await dispatchToProjectNode({
     baseUrl: params.baseUrl,
-    isSimulator: params.isSimulator,
     path: '/status',
     method: 'GET',
     apiKey: params.apiKey,
     accessLevel: params.accessLevel,
-    localPort: params.localPort,
   });
 
   if (!statusRes.ok) {
@@ -120,12 +110,10 @@ async function probeNodeStatusAndManifest(params: {
   } else {
     const manifestRes = await dispatchToProjectNode({
       baseUrl: params.baseUrl,
-      isSimulator: params.isSimulator,
       path: '/manifest',
       method: 'GET',
       apiKey: params.apiKey,
       accessLevel: params.accessLevel,
-      localPort: params.localPort,
     });
     if (manifestRes.ok) {
       const check = normalizeManifest(manifestRes.data);
@@ -147,7 +135,7 @@ async function probeNodeStatusAndManifest(params: {
   };
 }
 
-export function createApiRouter(getPort: () => number) {
+export function createApiRouter(_getPort: () => number) {
   const router = express.Router();
 
   const authRateLimiter = createRateLimiter({
@@ -659,7 +647,6 @@ export function createApiRouter(getPort: () => number) {
           name: p.name,
           type: p.type,
           apiBaseUrl: p.api_base_url,
-          isSimulator: p.is_simulator,
           status: p.status,
           lastLatencyMs: p.last_latency_ms,
           lastCheckedAt: p.last_checked_at,
@@ -683,7 +670,7 @@ export function createApiRouter(getPort: () => number) {
     }
   });
 
-  // 8.5. Test Manifest & Connectivity before connecting a project
+  // 8.5. Test Manifest & Live Connectivity before connecting a real project
   router.post(
     '/projects/test-manifest',
     enforceIpWhitelist,
@@ -692,8 +679,6 @@ export function createApiRouter(getPort: () => number) {
     async (req: AuthenticatedRequest, res: Response) => {
       const clientIp = req.clientIp || normalizeClientIp(req);
       try {
-        const isSimulator = Boolean(req.body?.isSimulator);
-        const type = String(req.body?.type || 'telegram_bot').trim() as ProjectType;
         const rawUrl = String(req.body?.apiBaseUrl || '').trim();
         const apiKey = String(req.body?.apiKey || '').trim();
         const customManifestRaw = req.body?.customManifest;
@@ -717,48 +702,20 @@ export function createApiRouter(getPort: () => number) {
           validatedCustomManifest = check.manifest;
         }
 
-        if (isSimulator) {
-          const validType: ProjectType = ['telegram_bot', 'web_app', 'website'].includes(type)
-            ? type
-            : 'telegram_bot';
-          const manifest = validatedCustomManifest ?? getSimulatorManifest(validType);
-          await writeAuditLog({
-            actorIp: clientIp,
-            action: 'MANIFEST_TESTED',
-            severity: 'INFO',
-            status: 'SUCCESS',
-            metadata: { mode: 'simulator', type: validType, actionsCount: manifest.actions.length },
-          });
-          res.json({
-            ok: true,
-            latencyMs: 2,
-            manifest,
-            telemetryPreview: {
-              running: true,
-              requestsToday: 1,
-              activeUsers: 1,
-              transportMode: validType === 'telegram_bot' ? 'webhook' : 'edge-cache',
-            },
-          });
-          return;
-        }
-
         const urlCheck = validateExternalUrl(rawUrl);
         if (!urlCheck.valid || !urlCheck.normalized) {
           res.status(400).json({ error: urlCheck.reason || "API URL manzili noto'g'ri." });
           return;
         }
         if (!apiKey) {
-          res.status(400).json({ error: 'Manifestni tekshirish uchun kamida bitta API kalit kiriting.' });
+          res.status(400).json({ error: 'Tashqi API tugunini tekshirish uchun kamida bitta API kalit kiriting.' });
           return;
         }
 
         const probe = await probeNodeStatusAndManifest({
           baseUrl: urlCheck.normalized,
-          isSimulator: false,
           apiKey,
           accessLevel: 'READ_ONLY',
-          localPort: getPort(),
         });
 
         await writeAuditLog({
@@ -767,7 +724,6 @@ export function createApiRouter(getPort: () => number) {
           severity: probe.ok ? 'INFO' : 'WARN',
           status: probe.ok ? 'SUCCESS' : 'ERROR',
           metadata: {
-            mode: 'external',
             baseUrl: urlCheck.normalized,
             httpStatus: probe.status,
             actionsCount: probe.manifest?.actions.length ?? validatedCustomManifest?.actions.length ?? 0,
@@ -806,13 +762,12 @@ export function createApiRouter(getPort: () => number) {
     }
   );
 
-  // 9. Create New Project (Encrypts API Keys with AES-256-GCM)
+  // 9. Create New Real Project (Encrypts API Keys with AES-256-GCM)
   router.post('/projects', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
     const clientIp = req.clientIp || normalizeClientIp(req);
     try {
       const name = String(req.body?.name || '').trim().slice(0, 120);
       const type = String(req.body?.type || '').trim() as ProjectType;
-      const isSimulator = Boolean(req.body?.isSimulator);
       const rawUrl = String(req.body?.apiBaseUrl || '').trim();
       const readOnlyKey = String(req.body?.readOnlyKey || '').trim();
       const adminControlKey = String(req.body?.adminControlKey || '').trim();
@@ -828,6 +783,12 @@ export function createApiRouter(getPort: () => number) {
       }
       if (!readOnlyKey && !adminControlKey) {
         res.status(400).json({ error: 'Kamida bitta API kalit (READ_ONLY yoki ADMIN_CONTROL) kiritilishi shart.' });
+        return;
+      }
+
+      const urlCheck = validateExternalUrl(rawUrl);
+      if (!urlCheck.valid || !urlCheck.normalized) {
+        res.status(400).json({ error: urlCheck.reason || "API URL manzili noto'g'ri." });
         return;
       }
 
@@ -850,49 +811,20 @@ export function createApiRouter(getPort: () => number) {
         validatedManifest = mCheck.manifest;
       }
 
-      let finalUrl = rawUrl;
-      let finalManifest: ProjectManifest | undefined = validatedManifest;
+      const probe = await probeNodeStatusAndManifest({
+        baseUrl: urlCheck.normalized,
+        apiKey: readOnlyKey || adminControlKey,
+        accessLevel: readOnlyKey ? 'READ_ONLY' : 'ADMIN_CONTROL',
+      });
 
-      if (isSimulator) {
-        const slugBase = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28) || 'node';
-        const slug = `${slugBase}-${crypto.randomBytes(2).toString('hex')}`;
-        finalUrl = `/sim/${slug}`;
-        finalManifest = validatedManifest ?? getSimulatorManifest(type, slug);
-        registerCustomSimulatorNode({
-          slug,
-          displayName: name,
-          kind: type,
-          readOnlyKey: readOnlyKey || undefined,
-          adminControlKey: adminControlKey || undefined,
-          manifest: finalManifest,
-        });
-      } else {
-        const check = validateExternalUrl(rawUrl);
-        if (!check.valid || !check.normalized) {
-          res.status(400).json({ error: check.reason || "API URL manzili noto'g'ri." });
-          return;
-        }
-        finalUrl = check.normalized;
-
-        if (!finalManifest) {
-          const probe = await probeNodeStatusAndManifest({
-            baseUrl: finalUrl,
-            isSimulator: false,
-            apiKey: readOnlyKey || adminControlKey,
-            accessLevel: readOnlyKey ? 'READ_ONLY' : 'ADMIN_CONTROL',
-            localPort: getPort(),
-          });
-          if (probe.ok && probe.manifest) {
-            finalManifest = probe.manifest;
-          }
-        }
-      }
+      const finalManifest = validatedManifest ?? probe.manifest ?? undefined;
 
       const project = await createProjectRecord({
         name,
         type,
-        apiBaseUrl: finalUrl,
-        isSimulator,
+        apiBaseUrl: urlCheck.normalized,
+        status: probe.ok ? 'online' : 'offline',
+        latencyMs: probe.latencyMs,
         readOnlyKey: readOnlyKey || undefined,
         adminControlKey: adminControlKey || undefined,
         manifestJson: finalManifest ? JSON.stringify(finalManifest) : null,
@@ -907,6 +839,8 @@ export function createApiRouter(getPort: () => number) {
         metadata: {
           name: project.name,
           type: project.type,
+          apiBaseUrl: urlCheck.normalized,
+          initialStatus: project.status,
           hasReadOnly: Boolean(readOnlyKey),
           hasAdminControl: Boolean(adminControlKey),
           manifestActions: finalManifest?.actions.length ?? 0,
@@ -915,13 +849,119 @@ export function createApiRouter(getPort: () => number) {
 
       res.status(201).json({
         project: {
-          ...project,
+          id: project.id,
+          name: project.name,
+          type: project.type,
+          apiBaseUrl: project.api_base_url,
+          status: project.status,
+          lastLatencyMs: project.last_latency_ms,
+          lastCheckedAt: project.last_checked_at,
           manifest: finalManifest ?? null,
+          createdAt: project.created_at,
         },
       });
     } catch (error) {
       console.error('Create project error:', error);
       res.status(500).json({ error: "Yangi loyihani qo'shishda xatolik." });
+    }
+  });
+
+  // 9.5. Update Existing Real Project Metadata / URL / Manifest
+  router.patch('/projects/:id', enforceIpWhitelist, requireAdminAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const clientIp = req.clientIp || normalizeClientIp(req);
+    try {
+      const projectId = Number(req.params.id);
+      const existing = await getProjectById(projectId);
+      if (!existing) {
+        res.status(404).json({ error: 'Loyiha topilmadi.' });
+        return;
+      }
+
+      const name = String(req.body?.name ?? existing.name).trim().slice(0, 120);
+      const type = String(req.body?.type ?? existing.type).trim() as ProjectType;
+      const rawUrl = String(req.body?.apiBaseUrl ?? existing.api_base_url).trim();
+
+      if (!name || name.length < 2) {
+        res.status(400).json({ error: "Loyiha nomi kamida 2 belgidan iborat bo'lishi kerak." });
+        return;
+      }
+      if (!['telegram_bot', 'web_app', 'website'].includes(type)) {
+        res.status(400).json({ error: "Loyiha turi noto'g'ri." });
+        return;
+      }
+
+      const urlCheck = validateExternalUrl(rawUrl);
+      if (!urlCheck.valid || !urlCheck.normalized) {
+        res.status(400).json({ error: urlCheck.reason || "API URL manzili noto'g'ri." });
+        return;
+      }
+
+      let manifestJsonArg: string | null | undefined = undefined;
+      if (req.body && Object.prototype.hasOwnProperty.call(req.body, 'manifest')) {
+        const rawManifest = req.body.manifest;
+        if (rawManifest === null || rawManifest === '') {
+          manifestJsonArg = null;
+        } else {
+          let parsedInput: unknown = rawManifest;
+          if (typeof rawManifest === 'string') {
+            try {
+              parsedInput = JSON.parse(rawManifest);
+            } catch {
+              res.status(400).json({ error: "Manifest JSON formati noto'g'ri." });
+              return;
+            }
+          }
+          const mCheck = normalizeManifest(parsedInput);
+          if (!mCheck.valid || !mCheck.manifest) {
+            res.status(400).json({ error: mCheck.error || "Manifest sxemasi noto'g'ri." });
+            return;
+          }
+          manifestJsonArg = JSON.stringify(mCheck.manifest);
+        }
+      }
+
+      const updated = await updateProjectRecord(projectId, {
+        name,
+        type,
+        apiBaseUrl: urlCheck.normalized,
+        manifestJson: manifestJsonArg,
+      });
+
+      if (!updated) {
+        res.status(404).json({ error: 'Loyiha topilmadi.' });
+        return;
+      }
+
+      await writeAuditLog({
+        actorIp: clientIp,
+        action: 'PROJECT_UPDATED',
+        targetProjectId: projectId,
+        severity: 'INFO',
+        status: 'SUCCESS',
+        metadata: {
+          name: updated.name,
+          type: updated.type,
+          apiBaseUrl: updated.api_base_url,
+          manifestUpdated: manifestJsonArg !== undefined,
+        },
+      });
+
+      res.json({
+        project: {
+          id: updated.id,
+          name: updated.name,
+          type: updated.type,
+          apiBaseUrl: updated.api_base_url,
+          status: updated.status,
+          lastLatencyMs: updated.last_latency_ms,
+          lastCheckedAt: updated.last_checked_at,
+          manifest: parseStoredManifest(updated.manifest_json),
+          createdAt: updated.created_at,
+        },
+      });
+    } catch (error) {
+      console.error('Update project error:', error);
+      res.status(500).json({ error: 'Loyiha sozlamalarini yangilashda xatolik.' });
     }
   });
 
@@ -945,9 +985,6 @@ export function createApiRouter(getPort: () => number) {
       const newPlainKey = typeof req.body?.plainKey === 'string' ? req.body.plainKey.trim() : '';
       if (newPlainKey) {
         await upsertProjectKey({ projectId, accessLevel, plainKey: newPlainKey });
-        if (project.is_simulator && project.api_base_url.startsWith('/sim/')) {
-          syncSimulatorKey(project.api_base_url.slice(5), accessLevel, newPlainKey);
-        }
         await writeAuditLog({
           actorIp: clientIp,
           action: 'API_KEY_ROTATED',
@@ -1056,10 +1093,8 @@ export function createApiRouter(getPort: () => number) {
 
       const result = await probeNodeStatusAndManifest({
         baseUrl: urlCheck.normalized,
-        isSimulator: project.is_simulator,
         apiKey: plainKey,
         accessLevel: activeReadKey.access_level,
-        localPort: getPort(),
       });
 
       const nextStatus = result.ok ? 'online' : 'offline';
@@ -1152,12 +1187,10 @@ export function createApiRouter(getPort: () => number) {
 
       const result = await dispatchToProjectNode({
         baseUrl: urlCheck.normalized,
-        isSimulator: project.is_simulator,
         path: `/jobs/${encodeURIComponent(jobId)}`,
         method: 'GET',
         apiKey: plainKey,
         accessLevel: activeReadKey.access_level,
-        localPort: getPort(),
       });
 
       if (!result.ok) {
@@ -1253,10 +1286,8 @@ export function createApiRouter(getPort: () => number) {
           });
           const probe = await probeNodeStatusAndManifest({
             baseUrl: urlCheck.normalized,
-            isSimulator: project.is_simulator,
             apiKey: plainProbeKey,
             accessLevel: probeKey.access_level,
-            localPort: getPort(),
           });
           if (probe.ok && probe.manifest) {
             manifest = probe.manifest;
@@ -1337,13 +1368,11 @@ export function createApiRouter(getPort: () => number) {
 
       const result = await dispatchToProjectNode({
         baseUrl: urlCheck.normalized,
-        isSimulator: project.is_simulator,
         path: endpointCheck.endpoint,
         method: action.method,
         apiKey: plainKey,
         accessLevel: selectedKey.access_level,
         body: action.method === 'GET' ? undefined : payloadObj,
-        localPort: getPort(),
       });
 
       await updateProjectStatus(projectId, result.ok ? 'online' : 'offline', result.latencyMs);
@@ -1462,13 +1491,11 @@ export function createApiRouter(getPort: () => number) {
 
       const result = await dispatchToProjectNode({
         baseUrl: project.api_base_url,
-        isSimulator: project.is_simulator,
         path,
         method,
         apiKey: plainAdminKey,
         accessLevel: 'ADMIN_CONTROL',
         body: req.body?.payload ?? {},
-        localPort: getPort(),
       });
 
       await writeAuditLog({
@@ -1509,7 +1536,6 @@ export function createApiRouter(getPort: () => number) {
       try {
         const reason = String(req.body?.reason || 'Favqulodda xavfsizlik izolatsiyasi (Admin Kill Switch)').trim().slice(0, 200);
         await triggerKillSwitchInDb(reason);
-        setAllSimulatorsRevoked(true);
 
         await writeAuditLog({
           actorIp: clientIp,
@@ -1581,7 +1607,6 @@ export function createApiRouter(getPort: () => number) {
         }
 
         await restoreKillSwitchInDb();
-        setAllSimulatorsRevoked(false);
 
         await writeAuditLog({
           actorIp: clientIp,

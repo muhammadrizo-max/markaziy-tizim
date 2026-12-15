@@ -22,7 +22,7 @@ interface AddProjectModalProps {
 }
 
 function generateSecureToken(prefix: string): string {
-  const bytes = new Uint8Array(12);
+  const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
   const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   return `${prefix}_${hex}`;
@@ -132,7 +132,7 @@ function getSampleManifestTemplate(type: ProjectType): ProjectManifest {
       {
         id: 'broadcast_form',
         type: 'form',
-        label: 'Kanalga xabar yuborish',
+        label: 'Kanal / foydalanuvchilarga xabar yuborish',
         endpoint: '/control/broadcast',
         method: 'POST',
         scope: 'ADMIN_CONTROL',
@@ -142,15 +142,14 @@ function getSampleManifestTemplate(type: ProjectType): ProjectManifest {
             label: 'Qabul qiluvchi (kanal yoki chat ID)',
             type: 'text',
             required: true,
-            defaultValue: '@visioncore_announcements',
-            placeholder: '@kanal_nomi',
+            placeholder: '@kanal_nomi yoki all',
           },
           {
             name: 'message',
             label: 'Xabar matni',
             type: 'textarea',
             required: true,
-            placeholder: 'E’lon matnini kiriting...',
+            placeholder: 'Xabar matnini kiriting...',
           },
         ],
       },
@@ -161,10 +160,9 @@ function getSampleManifestTemplate(type: ProjectType): ProjectManifest {
 export function AddProjectModal({ open, onClose, onCreated }: AddProjectModalProps) {
   const [name, setName] = useState('');
   const [type, setType] = useState<ProjectType>('telegram_bot');
-  const [isSimulator, setIsSimulator] = useState(true);
-  const [apiBaseUrl, setApiBaseUrl] = useState('https://api.example.com/visioncore');
-  const [readOnlyKey, setReadOnlyKey] = useState(() => generateSecureToken('vc_ro'));
-  const [adminControlKey, setAdminControlKey] = useState(() => generateSecureToken('vc_adm'));
+  const [apiBaseUrl, setApiBaseUrl] = useState('');
+  const [readOnlyKey, setReadOnlyKey] = useState('');
+  const [adminControlKey, setAdminControlKey] = useState('');
 
   // Manifest preview, editor & test states
   const [showSamplePanel, setShowSamplePanel] = useState(false);
@@ -205,13 +203,20 @@ export function AddProjectModal({ open, onClose, onCreated }: AddProjectModalPro
   const handleTestManifest = async () => {
     setError(null);
     setTestedResult(null);
+    if (!apiBaseUrl.trim()) {
+      setError("Avval tashqi loyihaning HTTP/HTTPS API manzilini kiriting.");
+      return;
+    }
+    if (!readOnlyKey.trim() && !adminControlKey.trim()) {
+      setError('Tekshirish uchun kamida bitta API kalit (READ_ONLY yoki ADMIN_CONTROL) kiriting.');
+      return;
+    }
     setTestingManifest(true);
     try {
       const res = await api.testManifest({
-        isSimulator,
         type,
-        apiBaseUrl: isSimulator ? undefined : apiBaseUrl.trim(),
-        apiKey: readOnlyKey.trim() || adminControlKey.trim() || undefined,
+        apiBaseUrl: apiBaseUrl.trim(),
+        apiKey: readOnlyKey.trim() || adminControlKey.trim(),
         customManifest: useCustomManifest ? customManifestText : undefined,
       });
       setTestedResult({
@@ -219,7 +224,7 @@ export function AddProjectModal({ open, onClose, onCreated }: AddProjectModalPro
         manifest: res.manifest,
       });
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Manifestni tekshirishda xatolik yuz berdi.');
+      setError(err instanceof ApiError ? err.message : 'Tashqi API tugunini tekshirishda xatolik yuz berdi.');
     } finally {
       setTestingManifest(false);
     }
@@ -228,19 +233,26 @@ export function AddProjectModal({ open, onClose, onCreated }: AddProjectModalPro
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (!readOnlyKey.trim() && !adminControlKey.trim()) {
+      setError('Kamida bitta API kalit (READ_ONLY yoki ADMIN_CONTROL) kiritilishi shart.');
+      return;
+    }
     setLoading(true);
     try {
       const res = await api.createProject({
         name: name.trim(),
         type,
-        isSimulator,
-        apiBaseUrl: isSimulator ? '/sim/custom' : apiBaseUrl.trim(),
+        apiBaseUrl: apiBaseUrl.trim(),
         readOnlyKey: readOnlyKey.trim() || undefined,
         adminControlKey: adminControlKey.trim() || undefined,
         manifest: useCustomManifest ? customManifestText : testedResult?.manifest,
       });
       setName('');
+      setApiBaseUrl('');
+      setReadOnlyKey('');
+      setAdminControlKey('');
       setTestedResult(null);
+      setUseCustomManifest(false);
       onCreated(res.project.id);
       onClose();
     } catch (err) {
@@ -281,7 +293,7 @@ export function AddProjectModal({ open, onClose, onCreated }: AddProjectModalPro
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="Masalan: VisionCore Sales Bot"
+                placeholder="Masalan: Kino Bot API"
                 className="w-full px-3 py-2 bg-[#0B0F17] border border-[#1E293B] focus:border-blue-500 focus:outline-none rounded-md text-sm text-slate-100"
               />
             </div>
@@ -300,55 +312,25 @@ export function AddProjectModal({ open, onClose, onCreated }: AddProjectModalPro
             </div>
           </div>
 
-          <div className="space-y-2">
-            <label className="block text-xs font-medium text-slate-300">Ulanish rejimi</label>
-            <div className="grid grid-cols-2 gap-2 p-1 bg-[#0B0F17] border border-[#1E293B] rounded-md">
-              <button
-                type="button"
-                onClick={() => {
-                  setIsSimulator(true);
-                  setTestedResult(null);
-                }}
-                className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                  isSimulator ? 'bg-[#1E293B] text-slate-100' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Ichki Sinov Tuguni
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setIsSimulator(false);
-                  setTestedResult(null);
-                }}
-                className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                  !isSimulator ? 'bg-[#1E293B] text-slate-100' : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                Tashqi HTTPS API
-              </button>
-            </div>
+          <div className="space-y-1.5">
+            <label className="block text-xs font-medium text-slate-300">Tashqi API URL manzili</label>
+            <input
+              type="url"
+              required
+              value={apiBaseUrl}
+              onChange={(e) => {
+                setApiBaseUrl(e.target.value);
+                setTestedResult(null);
+              }}
+              placeholder="https://bot-api.sizning-domeningiz.uz"
+              className="w-full px-3 py-2 bg-[#0B0F17] border border-[#1E293B] focus:border-blue-500 focus:outline-none rounded-md text-sm font-mono-tabular text-slate-100"
+            />
+            <p className="text-xs text-slate-500">
+              Ulanishda <span className="font-mono-tabular text-slate-400">GET /status</span> va{' '}
+              <span className="font-mono-tabular text-slate-400">GET /manifest</span> so‘rovlari orqali jonli holat hamda
+              amallar manifesti yuklanadi (SSRF himoyasi faol).
+            </p>
           </div>
-
-          {!isSimulator && (
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-slate-300">Tashqi API URL manzili</label>
-              <input
-                type="url"
-                required={!isSimulator}
-                value={apiBaseUrl}
-                onChange={(e) => {
-                  setApiBaseUrl(e.target.value);
-                  setTestedResult(null);
-                }}
-                placeholder="https://bot-api.visioncore.uz/v1"
-                className="w-full px-3 py-2 bg-[#0B0F17] border border-[#1E293B] focus:border-blue-500 focus:outline-none rounded-md text-sm font-mono-tabular text-slate-100"
-              />
-              <p className="text-xs text-slate-500">
-                Ulanishda /status yoki /manifest endpointidan JSON manifest avtomatik o'qiladi (SSRF tekshiruvi faol).
-              </p>
-            </div>
-          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div className="space-y-1.5">
@@ -367,7 +349,7 @@ export function AddProjectModal({ open, onClose, onCreated }: AddProjectModalPro
                 type="text"
                 value={readOnlyKey}
                 onChange={(e) => setReadOnlyKey(e.target.value)}
-                placeholder="vc_ro_..."
+                placeholder="Loyihadagi READ_ONLY API kalitni kiriting"
                 className="w-full px-3 py-2 bg-[#0B0F17] border border-[#1E293B] focus:border-blue-500 focus:outline-none rounded-md text-xs font-mono-tabular text-slate-100"
               />
             </div>
@@ -388,7 +370,7 @@ export function AddProjectModal({ open, onClose, onCreated }: AddProjectModalPro
                 type="text"
                 value={adminControlKey}
                 onChange={(e) => setAdminControlKey(e.target.value)}
-                placeholder="Bo'sh qoldirilsa READ_ONLY"
+                placeholder="Bo'sh qoldirilsa faqat READ_ONLY"
                 className="w-full px-3 py-2 bg-[#0B0F17] border border-[#1E293B] focus:border-blue-500 focus:outline-none rounded-md text-xs font-mono-tabular text-slate-100"
               />
             </div>
@@ -431,7 +413,7 @@ export function AddProjectModal({ open, onClose, onCreated }: AddProjectModalPro
                       }}
                       className="rounded border-slate-700 bg-[#131B29] text-blue-600"
                     />
-                    <span>Ushbu JSON manifestni loyiha uchun qo‘llash</span>
+                    <span>Ushbu JSON manifestni qo‘lda biriktirish</span>
                   </label>
 
                   <div className="flex items-center gap-2">
@@ -466,9 +448,15 @@ export function AddProjectModal({ open, onClose, onCreated }: AddProjectModalPro
                   spellCheck={false}
                   className="w-full p-2.5 bg-[#131B29] border border-[#1E293B] focus:border-blue-500 focus:outline-none rounded text-[11px] font-mono-tabular text-slate-200 resize-y"
                 />
-                <p className="text-[11px] text-slate-500">
-                  Har bir amal: type (button | toggle | form), scope (READ_ONLY | ADMIN_CONTROL), endpoint (/...) va fields maydonlaridan iborat.
-                </p>
+                <div className="text-[11px] text-slate-500 space-y-1">
+                  <p>
+                    Tashqi API tuguni <span className="font-mono-tabular text-slate-400">X-API-Key</span> va{' '}
+                    <span className="font-mono-tabular text-slate-400">X-VisionCore-Access-Level</span> sarlavhalarini
+                    tekshirishi va <span className="font-mono-tabular text-slate-400">GET /status</span>,{' '}
+                    <span className="font-mono-tabular text-slate-400">GET /manifest</span>, hamda fon vazifalari uchun{' '}
+                    <span className="font-mono-tabular text-slate-400">GET /jobs/{'{job_id}'}</span> javoblarini qaytarishi kerak.
+                  </p>
+                </div>
               </div>
             )}
 
@@ -477,7 +465,7 @@ export function AddProjectModal({ open, onClose, onCreated }: AddProjectModalPro
                 <div className="flex items-center justify-between text-xs">
                   <div className="flex items-center gap-2 text-emerald-300 font-medium">
                     <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                    <span>Manifest tasdiqlandi · {testedResult.manifest.actions.length} ta amal</span>
+                    <span>Tugun ulandi va manifest tasdiqlandi · {testedResult.manifest.actions.length} ta amal</span>
                   </div>
                   <span className="font-mono-tabular text-emerald-400">{testedResult.latencyMs} ms</span>
                 </div>
@@ -513,7 +501,7 @@ export function AddProjectModal({ open, onClose, onCreated }: AddProjectModalPro
               className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0"
             >
               <Plus className="w-4 h-4" />
-              <span>{loading ? 'Shifrlanmoqda...' : 'Saqlash va Ulash'}</span>
+              <span>{loading ? 'Ulanmoqda...' : 'Saqlash va Ulash'}</span>
             </button>
           </div>
         </form>

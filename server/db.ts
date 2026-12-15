@@ -41,7 +41,6 @@ export interface ProjectRow {
   name: string;
   type: ProjectType;
   api_base_url: string;
-  is_simulator: boolean;
   status: ProjectStatus;
   last_latency_ms: number | null;
   last_checked_at: string | null;
@@ -209,6 +208,10 @@ export async function ensureDatabaseInitialized(): Promise<void> {
           );
           INSERT INTO system_security_state (id, kill_switch_active, whitelist_enforced)
           VALUES (1, FALSE, FALSE) ON CONFLICT (id) DO NOTHING;
+          DELETE FROM audit_logs
+          WHERE action = 'SIMULATOR_NODE_REGISTERED'
+             OR target_project_id IN (SELECT id FROM projects WHERE is_simulator = TRUE OR api_base_url LIKE '/sim/%');
+          DELETE FROM projects WHERE is_simulator = TRUE OR api_base_url LIKE '/sim/%';
         `);
       } else {
         const db = getSqlite();
@@ -287,6 +290,10 @@ export async function ensureDatabaseInitialized(): Promise<void> {
           );
           INSERT OR IGNORE INTO system_security_state (id, kill_switch_active, whitelist_enforced)
           VALUES (1, 0, 0);
+          DELETE FROM audit_logs
+          WHERE action = 'SIMULATOR_NODE_REGISTERED'
+             OR target_project_id IN (SELECT id FROM projects WHERE is_simulator = 1 OR api_base_url LIKE '/sim/%');
+          DELETE FROM projects WHERE is_simulator = 1 OR api_base_url LIKE '/sim/%';
         `);
 
         const cols = db.prepare('PRAGMA table_info(projects)').all() as Array<{ name: string }>;
@@ -294,70 +301,12 @@ export async function ensureDatabaseInitialized(): Promise<void> {
           db.exec('ALTER TABLE projects ADD COLUMN manifest_json TEXT;');
         }
       }
-
-      await seedDefaultSimulatorProjectsIfEmpty();
     })().catch((err) => {
       initPromise = null;
       throw err;
     });
   }
   return initPromise;
-}
-
-async function seedDefaultSimulatorProjectsIfEmpty(): Promise<void> {
-  const existing = await listProjectsInternal();
-  if (existing.length > 0) return;
-
-  const sims: Array<{
-    name: string;
-    type: ProjectType;
-    apiBaseUrl: string;
-    readKey: string;
-    adminKey?: string;
-  }> = [
-    {
-      name: 'VisionCore Support Bot',
-      type: 'telegram_bot',
-      apiBaseUrl: '/sim/support-bot',
-      readKey: 'vc_ro_support_bot_7a91c4e8f2',
-      adminKey: 'vc_adm_support_bot_9e44b1d0c3',
-    },
-    {
-      name: 'VisionCore Orders Monitor',
-      type: 'telegram_bot',
-      apiBaseUrl: '/sim/orders-bot',
-      readKey: 'vc_ro_orders_bot_3f82a19d41',
-    },
-    {
-      name: 'VisionCore Corporate Portal',
-      type: 'website',
-      apiBaseUrl: '/sim/corporate-web',
-      readKey: 'vc_ro_corp_web_5c20e7b188',
-      adminKey: 'vc_adm_corp_web_8d11f4a620',
-    },
-  ];
-
-  const { getSimulatorManifest } = await import('./manifest.ts');
-  for (const sim of sims) {
-    const slug = sim.apiBaseUrl.startsWith('/sim/') ? sim.apiBaseUrl.slice(5) : undefined;
-    const project = await createProjectRecordInternal({
-      name: sim.name,
-      type: sim.type,
-      apiBaseUrl: sim.apiBaseUrl,
-      isSimulator: true,
-      readOnlyKey: sim.readKey,
-      adminControlKey: sim.adminKey,
-      manifestJson: JSON.stringify(getSimulatorManifest(sim.type, slug)),
-    });
-    await writeAuditLogInternal({
-      actorIp: '127.0.0.1',
-      action: 'SIMULATOR_NODE_REGISTERED',
-      targetProjectId: project.id,
-      severity: 'INFO',
-      status: 'SUCCESS',
-      metadata: { name: sim.name, type: sim.type },
-    });
-  }
 }
 
 function toBool(v: unknown): boolean {
@@ -385,7 +334,6 @@ function mapProjectRow(row: Record<string, unknown>): ProjectRow {
     name: String(row.name),
     type: row.type as ProjectType,
     api_base_url: String(row.api_base_url),
-    is_simulator: toBool(row.is_simulator),
     status: row.status as ProjectStatus,
     last_latency_ms: row.last_latency_ms !== null && row.last_latency_ms !== undefined ? Number(row.last_latency_ms) : null,
     last_checked_at: row.last_checked_at ? String(row.last_checked_at) : null,
@@ -642,30 +590,50 @@ export async function setProjectKeyActive(projectId: number, accessLevel: KeyAcc
     .run(isActive ? 1 : 0, revokedAt, projectId, accessLevel);
 }
 
-async function createProjectRecordInternal(params: {
+export async function createProjectRecord(params: {
   name: string;
   type: ProjectType;
   apiBaseUrl: string;
-  isSimulator: boolean;
+  status?: ProjectStatus;
+  latencyMs?: number | null;
   readOnlyKey?: string;
   adminControlKey?: string;
   manifestJson?: string | null;
 }): Promise<ProjectRow> {
+  await ensureDatabaseInitialized();
+  const initialStatus = params.status ?? 'offline';
+  const checkedAt = params.latencyMs !== undefined ? new Date().toISOString() : null;
   let project: ProjectRow;
   if (supabaseUrl) {
     const res = await getPg().query(
-      `INSERT INTO projects (name, type, api_base_url, is_simulator, status, manifest_json)
-       VALUES ($1, $2, $3, $4, 'online', $5) RETURNING *`,
-      [params.name, params.type, params.apiBaseUrl, params.isSimulator, params.manifestJson ?? null]
+      `INSERT INTO projects (name, type, api_base_url, is_simulator, status, last_latency_ms, last_checked_at, manifest_json)
+       VALUES ($1, $2, $3, FALSE, $4, $5, $6, $7) RETURNING *`,
+      [
+        params.name,
+        params.type,
+        params.apiBaseUrl,
+        initialStatus,
+        params.latencyMs ?? null,
+        checkedAt,
+        params.manifestJson ?? null,
+      ]
     );
     project = mapProjectRow(res.rows[0]);
   } else {
     const info = getSqlite()
       .prepare(
-        `INSERT INTO projects (name, type, api_base_url, is_simulator, status, manifest_json)
-         VALUES (?, ?, ?, ?, 'online', ?)`
+        `INSERT INTO projects (name, type, api_base_url, is_simulator, status, last_latency_ms, last_checked_at, manifest_json)
+         VALUES (?, ?, ?, 0, ?, ?, ?, ?)`
       )
-      .run(params.name, params.type, params.apiBaseUrl, params.isSimulator ? 1 : 0, params.manifestJson ?? null);
+      .run(
+        params.name,
+        params.type,
+        params.apiBaseUrl,
+        initialStatus,
+        params.latencyMs ?? null,
+        checkedAt,
+        params.manifestJson ?? null
+      );
     const row = getSqlite().prepare('SELECT * FROM projects WHERE id = ?').get(Number(info.lastInsertRowid)) as Record<string, unknown>;
     project = mapProjectRow(row);
   }
@@ -687,17 +655,40 @@ async function createProjectRecordInternal(params: {
   return project;
 }
 
-export async function createProjectRecord(params: {
-  name: string;
-  type: ProjectType;
-  apiBaseUrl: string;
-  isSimulator: boolean;
-  readOnlyKey?: string;
-  adminControlKey?: string;
-  manifestJson?: string | null;
-}): Promise<ProjectRow> {
+export async function updateProjectRecord(
+  projectId: number,
+  params: {
+    name: string;
+    type: ProjectType;
+    apiBaseUrl: string;
+    manifestJson?: string | null;
+  }
+): Promise<ProjectRow | null> {
   await ensureDatabaseInitialized();
-  return createProjectRecordInternal(params);
+  const includeManifest = params.manifestJson !== undefined;
+  if (supabaseUrl) {
+    const res = includeManifest
+      ? await getPg().query(
+          `UPDATE projects SET name = $1, type = $2, api_base_url = $3, manifest_json = $4 WHERE id = $5 RETURNING *`,
+          [params.name, params.type, params.apiBaseUrl, params.manifestJson ?? null, projectId]
+        )
+      : await getPg().query(
+          `UPDATE projects SET name = $1, type = $2, api_base_url = $3 WHERE id = $4 RETURNING *`,
+          [params.name, params.type, params.apiBaseUrl, projectId]
+        );
+    return res.rows[0] ? mapProjectRow(res.rows[0]) : null;
+  }
+  if (includeManifest) {
+    getSqlite()
+      .prepare('UPDATE projects SET name = ?, type = ?, api_base_url = ?, manifest_json = ? WHERE id = ?')
+      .run(params.name, params.type, params.apiBaseUrl, params.manifestJson ?? null, projectId);
+  } else {
+    getSqlite()
+      .prepare('UPDATE projects SET name = ?, type = ?, api_base_url = ? WHERE id = ?')
+      .run(params.name, params.type, params.apiBaseUrl, projectId);
+  }
+  const row = getSqlite().prepare('SELECT * FROM projects WHERE id = ? LIMIT 1').get(projectId) as Record<string, unknown> | undefined;
+  return row ? mapProjectRow(row) : null;
 }
 
 export async function updateProjectStatus(

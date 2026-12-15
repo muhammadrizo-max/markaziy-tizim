@@ -53,17 +53,20 @@ export function ipMatchesRule(clientIp: string, rule: string): boolean {
 
 export function validateExternalUrl(rawUrl: string): { valid: boolean; reason?: string; normalized?: string } {
   const trimmed = rawUrl.trim();
-  if (trimmed.startsWith('/sim/')) {
-    return { valid: true, normalized: trimmed };
+  if (!trimmed) {
+    return { valid: false, reason: "API URL manzilini kiriting." };
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    return { valid: false, reason: "Noto'g'ri URL formati." };
+    return { valid: false, reason: "Noto'g'ri URL formati (masalan: https://api.domen.uz)." };
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     return { valid: false, reason: 'Faqat HTTP yoki HTTPS protokollariga ruxsat berilgan.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { valid: false, reason: "URL manzilida login/parol ko'rsatish taqiqlangan." };
   }
   const hostname = parsed.hostname.toLowerCase();
   const allowLocalNodes = process.env.ALLOW_LOCAL_NODES === 'true';

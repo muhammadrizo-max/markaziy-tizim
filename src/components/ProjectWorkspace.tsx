@@ -13,6 +13,7 @@ import {
   X,
   Loader2,
   XCircle,
+  Pencil,
 } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
 import type {
@@ -23,6 +24,7 @@ import type {
   ProjectItem,
   ProjectManifest,
   ProjectTelemetry,
+  ProjectType,
 } from '../types';
 
 interface ProjectWorkspaceProps {
@@ -208,11 +210,17 @@ export function ProjectWorkspace({
   const [showManifestJson, setShowManifestJson] = useState(false);
   const [trackedJobs, setTrackedJobs] = useState<Record<string, TrackedJob>>({});
 
-  // Key rotation state
+  // Key rotation & project editing state
   const [editingKeyTier, setEditingKeyTier] = useState<KeyAccessLevel | null>(null);
   const [newKeyInput, setNewKeyInput] = useState('');
   const [keyBusy, setKeyBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+
+  const [editingProject, setEditingProject] = useState(false);
+  const [editName, setEditName] = useState(project.name);
+  const [editType, setEditType] = useState<ProjectType>(project.type);
+  const [editUrl, setEditUrl] = useState(project.apiBaseUrl);
+  const [editSaving, setEditSaving] = useState(false);
 
   const hasActiveReadKey =
     ((project.keys.readOnly.exists && project.keys.readOnly.isActive) ||
@@ -282,6 +290,10 @@ export function ProjectWorkspace({
     setTrackedJobs({});
     setConfirmActionId(null);
     setEditingKeyTier(null);
+    setEditingProject(false);
+    setEditName(project.name);
+    setEditType(project.type);
+    setEditUrl(project.apiBaseUrl);
     setConfirmDelete(false);
     setShowManifestJson(false);
     void loadTelemetry();
@@ -527,6 +539,33 @@ export function ProjectWorkspace({
         text: err instanceof ApiError ? err.message : "Loyihani o'chirishda xatolik.",
       });
       setKeyBusy(false);
+    }
+  };
+
+  const handleSaveProjectEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    setEditSaving(true);
+    setActionFeedback(null);
+    try {
+      await api.updateProject(project.id, {
+        name: editName.trim(),
+        type: editType,
+        apiBaseUrl: editUrl.trim(),
+      });
+      setEditingProject(false);
+      setActionFeedback({
+        kind: 'ok',
+        text: 'Loyiha sozlamalari yangilandi.',
+      });
+      await onRefreshProjects();
+      await loadTelemetry();
+    } catch (err) {
+      setActionFeedback({
+        kind: 'err',
+        text: err instanceof ApiError ? err.message : 'Loyiha sozlamalarini saqlashda xatolik.',
+      });
+    } finally {
+      setEditSaving(false);
     }
   };
 
@@ -807,7 +846,7 @@ export function ProjectWorkspace({
           <div className="flex items-center gap-2 text-xs text-slate-400 flex-wrap font-mono-tabular">
             <span>{typeLabel}</span>
             <span aria-hidden="true">·</span>
-            <span>{project.isSimulator ? 'Ichki Simulyator' : 'Tashqi API'}</span>
+            <span>Tashqi HTTP(S) Tugun</span>
             <span aria-hidden="true">·</span>
             <span className="text-slate-300">{project.apiBaseUrl}</span>
             {latencyMs !== null && (
@@ -825,7 +864,21 @@ export function ProjectWorkspace({
           </div>
         </div>
 
-        <div className="flex items-center gap-3 shrink-0 flex-wrap">
+        <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
+          <button
+            type="button"
+            onClick={() => {
+              setEditName(project.name);
+              setEditType(project.type);
+              setEditUrl(project.apiBaseUrl);
+              setEditingProject((prev) => !prev);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-300 bg-[#131B29] hover:bg-[#182234] border border-[#1E293B] rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            <Pencil className="w-3.5 h-3.5 text-slate-400" />
+            <span>Tahrirlash</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setShowManifestJson((prev) => !prev)}
@@ -876,6 +929,75 @@ export function ProjectWorkspace({
           )}
         </div>
       </div>
+
+      {editingProject && (
+        <form
+          onSubmit={handleSaveProjectEdit}
+          className="bg-[#131B29] border border-blue-500/40 rounded-lg p-5 space-y-4"
+        >
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-medium text-slate-100">Loyiha ulanish sozlamalarini tahrirlash</h3>
+            <button
+              type="button"
+              onClick={() => setEditingProject(false)}
+              className="p-1 text-slate-400 hover:text-slate-200"
+              aria-label="Yopish"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="space-y-1.5">
+              <label className="block text-xs text-slate-400">Loyiha nomi</label>
+              <input
+                type="text"
+                required
+                value={editName}
+                onChange={(e) => setEditName(e.target.value)}
+                className="w-full px-3 py-2 bg-[#0B0F17] border border-[#1E293B] focus:border-blue-500 focus:outline-none rounded-md text-xs text-slate-100"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="block text-xs text-slate-400">Loyiha turi</label>
+              <select
+                value={editType}
+                onChange={(e) => setEditType(e.target.value as ProjectType)}
+                className="w-full px-3 py-2 bg-[#0B0F17] border border-[#1E293B] focus:border-blue-500 focus:outline-none rounded-md text-xs text-slate-100"
+              >
+                <option value="telegram_bot">Telegram Bot</option>
+                <option value="web_app">Web Ilova</option>
+                <option value="website">Veb-Sayt</option>
+              </select>
+            </div>
+            <div className="space-y-1.5">
+              <label className="block text-xs text-slate-400">Tashqi API URL manzili</label>
+              <input
+                type="url"
+                required
+                value={editUrl}
+                onChange={(e) => setEditUrl(e.target.value)}
+                className="w-full px-3 py-2 bg-[#0B0F17] border border-[#1E293B] focus:border-blue-500 focus:outline-none rounded-md text-xs font-mono-tabular text-slate-100"
+              />
+            </div>
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setEditingProject(false)}
+              className="px-3.5 py-2 text-xs font-medium text-slate-300 bg-[#0B0F17] border border-[#1E293B] rounded-md"
+            >
+              Bekor qilish
+            </button>
+            <button
+              type="submit"
+              disabled={editSaving}
+              className="px-4 py-2 text-xs font-medium text-white bg-blue-600 hover:bg-blue-500 disabled:opacity-50 rounded-md"
+            >
+              {editSaving ? 'Saqlanmoqda...' : 'Saqlash'}
+            </button>
+          </div>
+        </form>
+      )}
 
       {showManifestJson && (
         <div className="bg-[#131B29] border border-[#1E293B] rounded-lg overflow-hidden">
@@ -1060,48 +1182,96 @@ export function ProjectWorkspace({
           </div>
         ) : telemetry ? (
           <>
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-              <div className="bg-[#131B29] border border-[#1E293B] rounded-lg p-4 space-y-1.5">
-                <div className="text-xs text-slate-400">Kunlik so'rovlar</div>
-                <div className="text-2xl font-semibold text-slate-100 font-mono-tabular">
-                  {Number(telemetry.requestsToday ?? 0).toLocaleString('uz-UZ')}
-                </div>
-              </div>
-              <div className="bg-[#131B29] border border-[#1E293B] rounded-lg p-4 space-y-1.5">
-                <div className="text-xs text-slate-400">Faol foydalanuvchilar</div>
-                <div className="text-2xl font-semibold text-slate-100 font-mono-tabular">
-                  {Number(telemetry.activeUsers ?? 0).toLocaleString('uz-UZ')}
-                </div>
-              </div>
-              <div className="bg-[#131B29] border border-[#1E293B] rounded-lg p-4 space-y-1.5">
-                <div className="text-xs text-slate-400">Xatolik darajasi</div>
-                <div className="text-2xl font-semibold text-slate-100 font-mono-tabular">
-                  {Number(telemetry.errorRatePct ?? 0).toFixed(2)}%
-                </div>
-              </div>
-              <div className="bg-[#131B29] border border-[#1E293B] rounded-lg p-4 space-y-1.5">
-                <div className="text-xs text-slate-400">Uzluksiz ishlash</div>
-                <div className="text-2xl font-semibold text-slate-100 font-mono-tabular">
-                  {formatDuration(Number(telemetry.uptimeSeconds ?? 0))}
-                </div>
-              </div>
-            </div>
-
             {(() => {
+              const standardCards: Array<{ key: string; label: string; value: string; tone?: string }> = [];
+              if (typeof telemetry.running === 'boolean') {
+                standardCards.push({
+                  key: 'running',
+                  label: 'Xizmat holati',
+                  value: telemetry.running ? 'Faol' : "To'xtatilgan",
+                  tone: telemetry.running ? 'text-emerald-400' : 'text-red-400',
+                });
+              }
+              if (typeof telemetry.requestsToday === 'number') {
+                standardCards.push({
+                  key: 'requestsToday',
+                  label: "Kunlik so'rovlar",
+                  value: telemetry.requestsToday.toLocaleString('uz-UZ'),
+                });
+              }
+              if (typeof telemetry.activeUsers === 'number') {
+                standardCards.push({
+                  key: 'activeUsers',
+                  label: 'Faol foydalanuvchilar',
+                  value: telemetry.activeUsers.toLocaleString('uz-UZ'),
+                });
+              }
+              if (typeof telemetry.errorRatePct === 'number') {
+                standardCards.push({
+                  key: 'errorRatePct',
+                  label: 'Xatolik darajasi',
+                  value: `${telemetry.errorRatePct.toFixed(2)}%`,
+                });
+              }
+              if (typeof telemetry.uptimeSeconds === 'number') {
+                standardCards.push({
+                  key: 'uptimeSeconds',
+                  label: 'Uzluksiz ishlash',
+                  value: formatDuration(telemetry.uptimeSeconds),
+                });
+              }
+              if (typeof telemetry.maintenanceMode === 'boolean') {
+                standardCards.push({
+                  key: 'maintenanceMode',
+                  label: 'Texnik rejim',
+                  value: telemetry.maintenanceMode ? 'Yoqilgan' : "O'chirilgan",
+                });
+              }
+              if (typeof telemetry.transportMode === 'string' && telemetry.transportMode.trim()) {
+                standardCards.push({
+                  key: 'transportMode',
+                  label: 'Transport',
+                  value: telemetry.transportMode,
+                });
+              }
+              if (typeof telemetry.rateLimitPerMin === 'number') {
+                standardCards.push({
+                  key: 'rateLimitPerMin',
+                  label: 'Rate Limit',
+                  value: `${telemetry.rateLimitPerMin}/daq`,
+                });
+              }
+
               const extraMetrics = extractExtraMetrics(telemetry);
-              if (extraMetrics.length === 0) return null;
+              const allCards: Array<{ key: string; label: string; value: string; tone?: string }> = [
+                ...standardCards,
+                ...extraMetrics.map((m) => ({ key: m.key, label: m.label, value: m.value })),
+              ];
+
+              if (allCards.length === 0) {
+                return (
+                  <div className="bg-[#131B29] border border-[#1E293B] rounded-lg p-5 text-xs text-slate-400">
+                    Tugun onlayn javob berdi, lekin /status ichida qo‘shimcha metrika maydonlari qaytarilmadi.
+                  </div>
+                );
+              }
+
               return (
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
-                  {extraMetrics.map((metric) => (
+                  {allCards.map((card) => (
                     <div
-                      key={metric.key}
+                      key={card.key}
                       className="bg-[#131B29] border border-[#1E293B] rounded-lg p-4 space-y-1.5"
                     >
-                      <div className="text-xs text-slate-400 truncate" title={metric.key}>
-                        {metric.label}
+                      <div className="text-xs text-slate-400 truncate" title={card.key}>
+                        {card.label}
                       </div>
-                      <div className="text-lg font-semibold text-slate-100 font-mono-tabular truncate">
-                        {metric.value}
+                      <div
+                        className={`text-xl font-semibold font-mono-tabular truncate ${
+                          card.tone || 'text-slate-100'
+                        }`}
+                      >
+                        {card.value}
                       </div>
                     </div>
                   ))}

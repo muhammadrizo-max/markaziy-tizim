@@ -4,7 +4,6 @@ import cookieParser from 'cookie-parser';
 import { ensureDatabaseInitialized } from './db.ts';
 import { strictCorsMiddleware } from './security.ts';
 import { createApiRouter } from './routes.ts';
-import { createSimulatorRouter } from './simulators.ts';
 
 export async function createApp(getPort: () => number = () => Number(process.env.PORT || 3000)): Promise<Express> {
   const app = express();
@@ -25,7 +24,7 @@ export async function createApp(getPort: () => number = () => Number(process.env
   app.use(cookieParser());
   app.use(strictCorsMiddleware);
 
-  // Guarantee schema & initial simulator seed exist on the very first serverless/API request
+  // Guarantee schema & clean migrations exist on the very first serverless/API request
   const ensureDbMiddleware: express.RequestHandler = async (_req, res, next) => {
     try {
       await ensureDatabaseInitialized();
@@ -36,7 +35,6 @@ export async function createApp(getPort: () => number = () => Number(process.env
     }
   };
 
-  app.use('/sim', ensureDbMiddleware, createSimulatorRouter());
   app.use('/api', ensureDbMiddleware, createApiRouter(getPort));
 
   return app;

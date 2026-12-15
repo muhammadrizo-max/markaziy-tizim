@@ -75,7 +75,6 @@ export interface ProjectItem {
   name: string;
   type: ProjectType;
   apiBaseUrl: string;
-  isSimulator: boolean;
   status: ProjectStatus;
   lastLatencyMs: number | null;
   lastCheckedAt: string | null;
@@ -117,18 +116,18 @@ export interface ProjectTelemetry {
   slug?: string;
   displayName?: string;
   kind?: string;
-  running: boolean;
-  maintenanceMode: boolean;
-  rateLimitPerMin: number;
-  transportMode: string;
-  requestsToday: number;
-  activeUsers: number;
-  errorRatePct: number;
-  uptimeSeconds: number;
+  running?: boolean;
+  maintenanceMode?: boolean;
+  rateLimitPerMin?: number;
+  transportMode?: string;
+  requestsToday?: number;
+  activeUsers?: number;
+  errorRatePct?: number;
+  uptimeSeconds?: number;
   manifest?: ProjectManifest;
   activeJobs?: BackgroundJobInfo[];
-  messagesSent: BroadcastEntry[];
-  logs: TelemetryLogItem[];
+  messagesSent?: BroadcastEntry[];
+  logs?: TelemetryLogItem[];
   [key: string]: unknown;
 }
 

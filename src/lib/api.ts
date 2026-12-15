@@ -122,9 +122,8 @@ export const api = {
   listProjects: () => requestJson<{ projects: ProjectItem[] }>('/api/projects'),
 
   testManifest: (payload: {
-    isSimulator: boolean;
     type: ProjectType;
-    apiBaseUrl?: string;
+    apiBaseUrl: string;
     apiKey?: string;
     customManifest?: string | ProjectManifest;
   }) =>
@@ -141,12 +140,25 @@ export const api = {
   createProject: (payload: {
     name: string;
     type: ProjectType;
-    isSimulator: boolean;
     apiBaseUrl: string;
     readOnlyKey?: string;
     adminControlKey?: string;
     manifest?: string | ProjectManifest;
   }) => requestJson<{ project: ProjectItem }>('/api/projects', { method: 'POST', body: JSON.stringify(payload) }),
+
+  updateProject: (
+    projectId: number,
+    payload: {
+      name: string;
+      type: ProjectType;
+      apiBaseUrl: string;
+      manifest?: string | ProjectManifest | null;
+    }
+  ) =>
+    requestJson<{ project: ProjectItem }>(`/api/projects/${projectId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
 
   updateProjectKey: (
     projectId: number,
